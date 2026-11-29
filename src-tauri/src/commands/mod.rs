@@ -1,4 +1,5 @@
 pub mod achievements;
+pub mod api;
 pub mod backup;
 pub mod blocks;
 pub mod calendar;

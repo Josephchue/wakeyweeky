@@ -3,6 +3,7 @@
 
 mod backup;
 mod commands;
+mod api;
 mod db;
 mod datetime;
 mod features;
@@ -163,6 +164,10 @@ pub fn run() {
                 db: Mutex::new(conn),
                 history: Mutex::new(commands::history::History::default()),
             });
+            // round98（外部协同 v1）：网关状态（开关 / 实际端口 / 错误）—— 监听本身按设置起停
+            app.manage(api::ExternalApi::default());
+            // round98：按设置同步监听（本批只读；关着就是空操作）
+            api::sync(app.handle());
             // round68（19.1）：解锁提示要能广播到前端（没有窗口也能求值，只是不弹）
             achievements::attach_app(app.handle());
 
@@ -265,6 +270,14 @@ pub fn run() {
             commands::templates::take_template_suggestion,
             commands::settings::get_settings,
             commands::settings::set_setting,
+            // round98（外部协同 v1）：设置页的网关状态 / token 轮换
+            commands::api::external_api_status,
+            commands::api::external_api_rotate_token,
+            // round99（外部协同 v2 · D7=A）：一 agent 一 token —— 列表 / 新建 / 按条吊销
+            commands::api::external_api_tokens,
+            commands::api::external_api_create_token,
+            commands::api::external_api_update_token_scope,
+            commands::api::external_api_revoke_token,
             commands::settings::reset_settings,
             // round81（3.1c₁ · 深-03）：`ui_locale=system` 时前端问它实际解析成哪种语言
             commands::settings::system_locale,

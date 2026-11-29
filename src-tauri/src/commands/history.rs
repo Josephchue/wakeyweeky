@@ -138,6 +138,46 @@ pub fn record<T>(
     Ok(out)
 }
 
+/// round99（外部协同 v2）：**整批 = 一步撤销** —— 一份批前快照包住 N 个子操作。
+///
+/// 与 `record` 的差别只有两点：
+/// 1. **失败整批回滚**（`restore_tables` 到批前）：`record` 里一个命令一般只有一条写，
+///    失败时由 SQL 自己管；而一批 200 步跑到第 5 步报错时，前 4 步已经落了库 —— 不留半批是硬要求。
+/// 2. 成功也只压**一份**快照（`record` 本来就是一份，所以复用同一套快照 / 空步比对规则）。
+///
+/// ⚠️ `op` 里不许再调 `record` / `record_batch`：`AppState.db` 是普通 `Mutex`（不可重入），
+/// 再进来就**死锁**。网关的批量执行器直接落在 `db::*` 函数上。
+///
+/// 为什么不包一层 SQL 事务：很多 `db::*` 写函数内部自己开 `unchecked_transaction`，
+/// 外层再 BEGIN 会报「cannot start a transaction within a transaction」；
+/// 快照回滚是 undo 已经用了很久的同一条路（整表恢复），语义一致且证明过。
+pub fn record_batch<T>(
+    state: &AppState,
+    label: &str,
+    op: impl FnOnce(&rusqlite::Connection) -> Result<T, String>,
+) -> Result<T, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    let before = db::dump_tables(&conn)?;
+    let out = match op(&conn) {
+        Ok(v) => v,
+        Err(e) => {
+            // 整批回滚：不留半批，也不进撤销栈（用户看不到一个只有一半的批次）
+            if let Err(restore) = db::restore_tables(&conn, &before) {
+                return Err(format!("{e} (rollback failed: {restore})"));
+            }
+            return Err(e);
+        }
+    };
+    crate::achievements::after_write(&conn);
+    let after = db::dump_tables(&conn)?;
+    if before == after {
+        return Ok(out); // 什么都没改：不入栈（与 `record` 同一口径）
+    }
+    let mut history = state.history.lock().map_err(|e| e.to_string())?;
+    history.push_undo(label, before);
+    Ok(out)
+}
+
 #[tauri::command]
 pub fn undo(state: State<'_, AppState>) -> Result<HistoryOutcome, String> {
     undo_impl(&state)
@@ -619,5 +659,65 @@ mod tests {
         undo_impl(&state).expect("撤销");
         assert!(unlocked("undo_first"), "撤销要点亮「计划有变」");
         assert!(unlocked("undo_after_delete"), "撤销删除要点亮「亡羊补牢」");
+    }
+
+    /// round99（外部协同 v2）：`record_batch` —— **整批 = 一步撤销**。
+    /// 三次建任务在同一批里 → Ctrl+Z 一次全部消失（若按每步 record，这里会只回来一条 → 红）。
+    #[test]
+    fn test_record_batch_is_one_undo_step() {
+        let state = test_state();
+        record_batch(&state, "外部：测试/ba7e12", |conn| {
+            for i in 0..3 {
+                db::create_task(conn, &format!("批量任务 {i}"), None)?;
+            }
+            Ok(())
+        })
+        .expect("批量成功");
+        assert_eq!(task_count(&state), 3);
+
+        let out = undo_impl(&state).expect("撤销失败");
+        assert_eq!(out.label, "外部：测试/ba7e12", "撤销提示要看得出是外部批次");
+        assert_eq!(task_count(&state), 0, "一次撤销要把整批一起还回来");
+        assert!(undo_impl(&state).is_err(), "整批只占一步，撤完就到底了");
+    }
+
+    /// 失败整批回滚：前两步已经落库，第三步报错 → 库里**一行都不能留**、也不进撤销栈。
+    ///
+    /// 先证红（同一段 op 不走 `record_batch` 时确实会留半批）—— 这就是回滚存在的原因。
+    #[test]
+    fn test_record_batch_failure_rolls_back_whole_batch() {
+        let state = test_state();
+
+        // ① 证红：不带分批保护时，失败会留下前两步
+        {
+            let conn = state.db.lock().expect("锁库失败");
+            let partial = (|| -> Result<(), String> {
+                db::create_task(&conn, "半批 A", None)?;
+                db::create_task(&conn, "半批 B", None)?;
+                Err("第三步故意失败".to_string())
+            })();
+            assert!(partial.is_err());
+            assert_eq!(db::list_tasks(&conn).unwrap().len(), 2, "证红：没有回滚就留半批");
+        }
+
+        // ② 绿：同样的 op 走 record_batch → 全部回滚、栈不长
+        let before = task_count(&state);
+        let err = record_batch(&state, "外部：测试/半批", |conn| -> Result<(), String> {
+            db::create_task(conn, "半批 C", None)?;
+            db::create_task(conn, "半批 D", None)?;
+            Err("第三步故意失败".to_string())
+        })
+        .expect_err("必须报错");
+        assert!(err.contains("第三步故意失败"), "原始错误要透出来：{err}");
+        assert_eq!(task_count(&state), before, "失败批次不许留任何一行");
+        assert!(undo_impl(&state).is_err(), "失败批次不进撤销栈");
+    }
+
+    /// 空批不入栈（与 `record` 的空步口径一致）：批里什么都没改 → 不算一步。
+    #[test]
+    fn test_record_batch_no_op_does_not_grow_the_stack() {
+        let state = test_state();
+        record_batch(&state, "外部：测试/空", |_conn| Ok(0usize)).expect("空批成功");
+        assert!(undo_impl(&state).is_err(), "空批不该占撤销栈");
     }
 }

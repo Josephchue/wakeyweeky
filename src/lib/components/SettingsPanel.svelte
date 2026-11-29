@@ -118,6 +118,7 @@
   import { openHelp, showFirstRunAgain } from "../stores/guide.svelte";
   import { closeDrift } from "../stores/drift.svelte";
   import { achievements, loadAchievements, openAchievements } from "../stores/achievements.svelte";
+  import ExternalApiSettings from "./ExternalApiSettings.svelte";
 
   /** round78（栈-01）：设置弹层的开关**上提到 `ui.svelte`** —— 面板栈要看得见它
    *  （不然点顶栏「总览」时设置明明开着却不关：同级不替换）。组件里只读。 */
@@ -128,6 +129,8 @@
     { id: "density", label: "ui.sanity_settings.141" },
     { id: "timeline", label: "ui.sanity_settings.142" },
     { id: "alert", label: "ui.sanity_settings.143" },
+    // round98（外部协同 v1）：高频但独立的一面，放在「更多」之前
+    { id: "api", label: "ui.external_api.01" },
     { id: "more", label: "ui.sanity_settings.144" },
   ];
   let activeGroup = $state("theme");
@@ -1257,7 +1260,13 @@
           <p class="hint">{t("msg.features.26")}</p>
         </section>
 
-        <!-- ===================== ⑤ 更多（低频区 · 默认收起） ===================== -->
+        <!-- ===================== ⑤ 外部协同（round98 · 只读网关） ===================== -->
+        <section class="group" id="settings-group-api">
+          <h3 class="sec">{t("ui.external_api.01")}</h3>
+          <ExternalApiSettings />
+        </section>
+
+        <!-- ===================== ⑥ 更多（低频区 · 默认收起） ===================== -->
         <section class="group" id="settings-group-more">
           <h3 class="sec">{t("ui.sanity_settings.144")}</h3>
           <button

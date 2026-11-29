@@ -31,7 +31,7 @@
 
 ## 三、Rust 依赖
 
-直接依赖 15 个；完整依赖树来自 crates.io，共 497 个 crate。
+直接依赖 16 个；完整依赖树来自 crates.io，共 501 个 crate。
 
 | crate | 版本 | 许可 | 用途 |
 | --- | --- | --- | --- |
@@ -49,15 +49,16 @@
 | `tauri-plugin-notification` | 2.5.0 | Apache-2.0 OR MIT | 运行时 |
 | `tauri-plugin-single-instance` | 2.5.0 | Apache-2.0 OR MIT | 运行时 |
 | `tauri-plugin-window-state` | 2.5.0 | Apache-2.0 OR MIT | 运行时 |
+| `tiny_http` | 0.12.0 | MIT OR Apache-2.0 | 运行时 |
 | `uuid` | 1.26.1 | Apache-2.0 OR MIT | 运行时 |
 
 ### 完整依赖树的许可分布
 
 | 许可 | 数量 |
 | --- | --- |
-| MIT OR Apache-2.0 | 231 |
+| MIT OR Apache-2.0 | 234 |
 | MIT | 113 |
-| Apache-2.0 OR MIT | 51 |
+| Apache-2.0 OR MIT | 52 |
 | Unicode-3.0 | 18 |
 | Zlib OR Apache-2.0 OR MIT | 17 |
 | MIT/Apache-2.0 | 16 |
@@ -87,7 +88,7 @@
 
 ## 四、许可审计
 
-**范围 = 全部依赖**（npm 109 个包 + cargo 497 个 crate；不只直接依赖）。
+**范围 = 全部依赖**（npm 109 个包 + cargo 501 个 crate；不只直接依赖）。
 
 **npm 全树的许可分布**
 

@@ -39,3 +39,75 @@ export function refreshWindowTheme(): Promise<void> {
 export function resetSettings(): Promise<void> {
   return call<void>("reset_settings");
 }
+
+/** round98（外部协同 v1）：网关的监听状态（实际端口 / 错误）。 */
+export interface ExternalApiStatus {
+  running: boolean;
+  port: number;
+  error: string | null;
+}
+
+/** round98：设置页打开时 / 改完开关后问一次（不读设置原文）。 */
+export function externalApiStatus(): Promise<ExternalApiStatus> {
+  return call<ExternalApiStatus>("external_api_status");
+}
+
+/** round98：一键轮换 token（返回新值；旧 token 下一个请求就 401）。 */
+export function rotateExternalApiToken(): Promise<string> {
+  return call<string>("external_api_rotate_token");
+}
+
+/** round100：一条 token（`token` 是明文，设置页可复制；写范围跟着这一条走）。 */
+export interface ApiTokenRow {
+  id: string;
+  label: string;
+  token: string;
+  createdAt: number;
+  lastUsedAt: number | null;
+  /** 1.2.0 降级期间可能留下的旧字段；新代码不写，界面上不再显示「已吊销」。 */
+  revokedAt: number | null;
+  writeCategories: string[];
+  allowNewCategory: boolean;
+  /** UI 上就是分类 chips 里的「未分类」（新建默认勾）。 */
+  allowUncategorized: boolean;
+}
+
+/** round100：全部**有效** token（新的在后；删了就没了）。 */
+export function externalApiTokens(): Promise<ApiTokenRow[]> {
+  return call<ApiTokenRow[]>("external_api_tokens");
+}
+
+/** round100：新建一条（标签 1–40 字；空 = `新建 token N`；写范围一次带上）。 */
+export function createExternalApiToken(
+  label: string,
+  writeCategories: string[],
+  allowNewCategory: boolean,
+  allowUncategorized: boolean,
+): Promise<ApiTokenRow> {
+  return call<ApiTokenRow>("external_api_create_token", {
+    label,
+    writeCategories,
+    allowNewCategory,
+    allowUncategorized,
+  });
+}
+
+/** round100：改某条 token 的写范围（其余 token 不受影响）。 */
+export function updateExternalApiTokenScope(
+  id: string,
+  writeCategories: string[],
+  allowNewCategory: boolean,
+  allowUncategorized: boolean,
+): Promise<ApiTokenRow> {
+  return call<ApiTokenRow>("external_api_update_token_scope", {
+    id,
+    writeCategories,
+    allowNewCategory,
+    allowUncategorized,
+  });
+}
+
+/** round100：删除一条（幂等：不存在返回 false；不现场补一条）。 */
+export function deleteExternalApiToken(id: string): Promise<boolean> {
+  return call<boolean>("external_api_revoke_token", { id });
+}

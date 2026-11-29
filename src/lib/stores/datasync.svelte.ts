@@ -4,9 +4,11 @@
  * 背景（`docs/plans/round93-…` §2）：学业OS / 脚本会**直接开 SQLite 写**。App 的写路径都是
  * 「写完整个重拉」，但**别的连接**提交时 App 不知道 —— 界面停在旧数据，直到你翻周/重启。
  *
- * 两条腿（你 2026-11-21 拍板）：
+ * 三条腿：
  * - **自动**：每 2.5 秒读一次 `PRAGMA data_version`（Rust `commands::data`）。它只在**外部提交**后变，
- *   App 自己写库不涨 → 不会自激。变了就整周重拉 + 一条提示。
+ *   App 自己写库不涨 → 不会自激。变了就整周重拉 + 一条提示（legacy 直写）。
+ * - **推送**（round98 · 外部协同 v1）：网关写成功后后端 `emit("data-changed")` → 前端静默整周重拉
+ *   （v1 只建通道；真写触发在 round99）。
  * - **手动**：头部 `↻` / 局内键 `R` → `reloadAll()`（不等轮询）。
  *
  * 边界（都是踩过的坑换来的）：
@@ -16,6 +18,8 @@
  * - 失败只打日志（`ipc/call` 已经统一弹过 Toast，别叠）。
  */
 import { getDataVersionQuiet } from "../ipc/data";
+// round98（外部协同 v1）：网关写的推送（`data-changed`）
+import { onDataChanged, type DataChangedPayload } from "../ipc/events";
 import { t } from "../i18n/i18n.svelte";
 import { drag } from "./drag.svelte";
 import { reloadWeek } from "./blocks.svelte";
@@ -32,6 +36,10 @@ let timer: ReturnType<typeof setInterval> | null = null;
 let last: number | null = null;
 /** 上一轮还在跑（重拉慢时别叠上一层） */
 let inFlight = false;
+/** 推送来的时候正在编辑 / 拖 / 拿起 → 先记下，等下一次 tick 且不忙时补做 */
+let pendingPush: { external: boolean } | null = null;
+/** `startDataWatch` 注册的 `data-changed` 退订函数 */
+let unlisten: (() => void) | null = null;
 
 /** 正在编辑 / 拖 / 拿起 → 这一轮先不动（下一轮再看） */
 function busy(): boolean {
@@ -69,10 +77,44 @@ export async function reloadAll(opts: { external?: boolean } = {}): Promise<void
   if (opts.external) toast(t("ui.app.10"));
 }
 
+/**
+ * round98：收到 `data-changed` —— **按来源决定要不要提示**：
+ * - `source:"api"`（网关写）→ 静默整周重拉（用户没动界面，别用「检测到外部改动」打扰）；
+ * - `source:"legacy"`（别的连接直写）→ 沿用 round94 的提示（那句本来就是给 legacy 的）。
+ * 正在编辑 / 拖 / 拿起时顺延到下一次 tick（与 `pollDataVersion` 同一条纪律）。
+ */
+export async function applyDataChanged(payload: DataChangedPayload): Promise<void> {
+  const external = payload.source === "legacy";
+  if (busy() || inFlight) {
+    // 单槽但要**合并**来源：先来 api 再来 legacy，legacy 的提示不能被吞掉
+    pendingPush = { external: (pendingPush?.external ?? false) || external };
+    return;
+  }
+  inFlight = true;
+  try {
+    await reloadAll({ external });
+  } finally {
+    inFlight = false;
+  }
+}
+
 /** 一次轮询（导出给单测；产品里由 `startDataWatch` 的定时器调） */
 export async function pollDataVersion(): Promise<void> {
   if (inFlight) return;
   if (typeof document !== "undefined" && document.hidden) return;
+  // 推送被顺延过：这一轮先把「欠的那次重拉」补上（仍在编辑就继续等）
+  if (pendingPush) {
+    if (busy()) return;
+    const p = pendingPush;
+    pendingPush = null;
+    inFlight = true;
+    try {
+      await reloadAll({ external: p.external });
+    } finally {
+      inFlight = false;
+    }
+    return;
+  }
   inFlight = true;
   try {
     // 用 quiet 版：轮询失败只记日志，不每 2.5 秒弹一条错误（6b P2）
@@ -106,6 +148,14 @@ export function startDataWatch(): void {
     })
     .catch((err) => console.error("[datasync] 建基线失败（第一次 tick 会重试）", err));
   timer = setInterval(() => void pollDataVersion(), POLL_MS);
+  // round98：网关写的推送（v1 只建通道；真写触发在 round99）
+  void onDataChanged((payload) => applyDataChanged(payload))
+    .then((fn) => {
+      // 订阅在 `stopDataWatch` 之后才 resolve：立刻退订，别把监听留给已卸载的页面
+      if (timer === null) fn();
+      else unlisten = fn;
+    })
+    .catch((err) => console.error("[datasync] 订阅 data-changed 失败（轮询照常）", err));
 }
 
 /** 停轮询（组件卸载 / 测试收尾） */
@@ -114,5 +164,10 @@ export function stopDataWatch(): void {
     clearInterval(timer);
     timer = null;
   }
+  if (unlisten) {
+    unlisten();
+    unlisten = null;
+  }
+  pendingPush = null;
   last = null;
 }

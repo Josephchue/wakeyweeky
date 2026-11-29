@@ -26,6 +26,7 @@ const {
   saveRemindLead,
   saveSchedulerEnabled,
   saveUiLocale,
+  saveExternalApiEnabled,
 } = await import("./settings.svelte");
 const { getLocale } = await import("../i18n/i18n.svelte");
 
@@ -55,6 +56,10 @@ function resetPrefs() {
   prefs.backlogGrouped = false;
   prefs.backlogCollapsed = [];
   prefs.uiLocale = "zh";
+  // round98：外部协同三键回默认，避免用例之间互相污染
+  prefs.externalApiEnabled = false;
+  prefs.externalApiPort = 39123;
+  prefs.externalApiToken = "";
 }
 
 beforeEach(() => {
@@ -238,5 +243,46 @@ describe("写设置：成对写、失败不动状态", () => {
     expect(prefs.uiLocale).toBe("system");
     expect(getLocale()).toBe("zh");
     vi.unstubAllGlobals();
+  });
+});
+
+describe("round98：外部协同（只读网关）", () => {
+  it("三键映射：开关 / 端口 / token；坏端口回 39123", async () => {
+    vi.mocked(ipc.getSettings).mockResolvedValue({
+      values: {
+        ...ALL_KEYS,
+        external_api_enabled: "1",
+        external_api_port: "40000",
+        external_api_token: "0123456789abcdef0123456789abcdef", // privacy-scan:allow —— 测试用假 token
+      },
+    });
+    await loadPrefs();
+    expect(prefs.externalApiEnabled).toBe(true);
+    expect(prefs.externalApiPort).toBe(40000);
+    expect(prefs.externalApiToken).toBe("0123456789abcdef0123456789abcdef");
+
+    vi.mocked(ipc.getSettings).mockResolvedValue({
+      values: {
+        ...ALL_KEYS,
+        external_api_enabled: "0",
+        external_api_port: "99999",
+        external_api_token: "",
+      },
+    });
+    await loadPrefs();
+    expect(prefs.externalApiEnabled).toBe(false);
+    expect(prefs.externalApiPort).toBe(39123);
+    expect(prefs.externalApiToken).toBe("");
+  });
+
+  it("saveExternalApiEnabled：写 1/0；失败返回 false 且状态不动", async () => {
+    vi.mocked(ipc.setSetting).mockResolvedValue(undefined);
+    await expect(saveExternalApiEnabled(true)).resolves.toBe(true);
+    expect(ipc.setSetting).toHaveBeenCalledWith("external_api_enabled", "1");
+    expect(prefs.externalApiEnabled).toBe(true);
+
+    vi.mocked(ipc.setSetting).mockRejectedValue(new Error("mock: 写失败"));
+    await expect(saveExternalApiEnabled(false)).resolves.toBe(false);
+    expect(prefs.externalApiEnabled).toBe(true);
   });
 });

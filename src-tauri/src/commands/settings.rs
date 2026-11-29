@@ -65,6 +65,20 @@ pub const KEY_TEMPLATE_PREVIEW: &str = "template_preview";
 pub const KEY_SLOT_HEIGHT: &str = "slot_height";
 /// round82（3.1c₂ · 绑-08）：用户键位覆盖（JSON：动作 id → 组合串）—— 命令表在前端，这里只保证「是对象、值是短串」
 pub const KEY_BINDINGS: &str = "key_bindings";
+/// round98（外部协同 v1）：本机只读网关开关（默认关）。关 = 不监听、端口立即释放。
+pub const KEY_EXTERNAL_API_ENABLED: &str = "external_api_enabled";
+/// round98：网关端口（1024–65535；默认 39123 优先，被占时把系统分配的实际端口写回这里）
+pub const KEY_EXTERNAL_API_PORT: &str = "external_api_port";
+/// round98：Bearer token（32 位 hex；设置页可一键轮换）。存 settings → 会随备份导出（契约 tokenStorage 同口径）
+pub const KEY_EXTERNAL_API_TOKEN: &str = "external_api_token";
+/// round98：写路径的单调版本号（round99 起每次写 +1）；本批只读 → 恒 0、无 UI
+pub const KEY_API_STATE_VERSION: &str = "api_state_version";
+// round100：全局写范围 3 键已删（迁移 013）—— 写范围现在在 `api_tokens` 行上，每条 token 各带各的。
+
+/// round98：网关端口的默认值 / 合法区间（与契约 `transport.defaultPort` 一致）
+pub const DEFAULT_API_PORT: i64 = 39123;
+pub const MIN_API_PORT: i64 = 1024;
+pub const MAX_API_PORT: i64 = 65535;
 
 /// round68（19.1）：成就（暗章）—— 默认开（round85 起唯一版本恒可用，以前那个「不靠默认关隐藏」的 Lite 分支已删）
 pub const KEY_ACHIEVEMENTS: &str = crate::achievements::SETTING_KEY;
@@ -95,7 +109,9 @@ pub const DEFAULT_BACKLOG_HEIGHT: i64 = 180;
 /// round87（3.3 字体方案）：+1 键（界面字体族 `ui_font`，默认档 = 旧观感）→ **54**。
 /// E1：+4 键（`backlog_top_mode` / `backlog_auto_hide` / `header_layout` / `layout_backlog_edge`）→ **58**。
 /// E1 修复批：+1 键（`backlog_height` 上/下档高度）→ **59**。
-pub const KNOWN_KEYS: [&str; 59] = [
+/// round98（外部协同 v1）：+4 键（网关开关 / 端口 / token / 内部版本号）→ **63**。
+/// round99（外部协同 v2）：+3 键（可写分类 / 允许新建分类 / 允许写未分类）→ **66**。
+pub const KNOWN_KEYS: [&str; 63] = [
     KEY_BUDGET,
     KEY_ENABLED,
     KEY_SCHEDULER,
@@ -168,6 +184,11 @@ pub const KNOWN_KEYS: [&str; 59] = [
     appearance::KEY_NIGHT_END,
     // round82（3.1c₂ · 绑-08）：用户键位覆盖（JSON）
     KEY_BINDINGS,
+    // round98（外部协同 v1）：4 键
+    KEY_EXTERNAL_API_ENABLED,
+    KEY_EXTERNAL_API_PORT,
+    KEY_EXTERNAL_API_TOKEN,
+    KEY_API_STATE_VERSION,
 ];
 
 /// 开始提醒提前的可选档位（分钟；0 = 到点提醒 —— 界面上写「到点」）
@@ -236,6 +257,57 @@ fn normalize_slot_height(raw: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// round98（外部协同 v1）：端口 —— 1024–65535；读与写共用这一条（返回规范十进制串）。
+pub fn normalize_api_port(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    let port: i64 = t.parse().ok()?;
+    (MIN_API_PORT..=MAX_API_PORT).contains(&port).then(|| port.to_string())
+}
+
+/// round98：token —— 空串 = 清掉（下次开启时重生成），否则 16–128 位十六进制（生成的 32 位正好在内）。
+pub fn normalize_api_token(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Some(String::new());
+    }
+    let hex = t.chars().all(|c| c.is_ascii_hexdigit());
+    (hex && (16..=128).contains(&t.len())).then(|| t.to_string())
+}
+
+/// round98（外部协同 v1）：改这个键之后**要不要重启网关** —— `apply_side_effects` 的唯一判定，
+/// 单测直接喂键名（造不出 `AppHandle`，至少把「哪些键会触发」钉住）。
+pub fn restarts_external_api(key: &str) -> bool {
+    matches!(key, KEY_EXTERNAL_API_ENABLED | KEY_EXTERNAL_API_PORT)
+}
+
+/// round98：`api_state_version` —— 非负整数（round99 的乐观锁计数；本批只读 → 恒 0）。
+pub fn normalize_api_state_version(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    let n: i64 = t.parse().ok()?;
+    (n >= 0).then(|| n.to_string())
+}
+
+/// round99：外部可写分类白名单 —— JSON 字符串数组，逐项 trim、非空、≤40 字（与 `db::MAX_CATEGORY_CHARS`
+/// 和前端输入框同一口径）、最多 200 项、去重（保留首次出现的顺序）。读与写共用这一条。
+pub fn normalize_api_write_categories(raw: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let items = value.as_array()?;
+    if items.len() > 200 {
+        return None;
+    }
+    let mut names: Vec<String> = Vec::new();
+    for item in items {
+        let name = item.as_str()?.trim();
+        if name.is_empty() || name.chars().count() > 40 {
+            return None;
+        }
+        if !names.iter().any(|n| n == name) {
+            names.push(name.to_string());
+        }
+    }
+    serde_json::to_string(&names).ok()
 }
 
 /// `header_layout` 的规范形态：`{"left":[组],"right":[组]}`，两个组各出现一次
@@ -439,6 +511,14 @@ pub fn get_settings_impl(conn: &Connection) -> Result<Settings, String> {
             }
             // round82（3.1c₂ · 绑-08）：键位覆盖 —— 缺键 / 坏 JSON / 结构不对 → 读回 `{}`（= 全默认）
             KEY_BINDINGS => normalize_key_bindings(&stored).unwrap_or_else(|| "{}".to_string()),
+            // round98（外部协同 v1）：开关 / 端口 / token / 版本号 —— 坏值一律回默认（读侧永不报错）
+            KEY_EXTERNAL_API_ENABLED => {
+                if stored.trim() == "1" { "1" } else { "0" }.to_string()
+            }
+            KEY_EXTERNAL_API_PORT => normalize_api_port(&stored)
+                .unwrap_or_else(|| DEFAULT_API_PORT.to_string()),
+            KEY_EXTERNAL_API_TOKEN => normalize_api_token(&stored).unwrap_or_default(),
+            KEY_API_STATE_VERSION => normalize_api_state_version(&stored).unwrap_or_else(|| "0".to_string()),
             // round77（3.1b）：图标集 / 块内第二行 —— 缺省 / 坏值回默认（与 i18n 那个键同口径：
             // 纯展示项，写坏值没必要报错，读回默认就行）
             appearance::KEY_ICON_SET => {
@@ -701,6 +781,32 @@ pub fn set_setting_impl(conn: &Connection, key: &str, value: &str) -> Result<(),
             })?;
             db::set_setting(conn, key, &canonical)
         }
+        // round98（外部协同 v1）：开关 / 端口 / token / 版本号 —— 值域在 `normalize_api_*` 里（读与写共用）
+        KEY_EXTERNAL_API_ENABLED => {
+            if v != "0" && v != "1" {
+                return Err(i18n::t(i18n::msg::ERR_CMD_SETTINGS_04).to_string());
+            }
+            db::set_setting(conn, key, v)
+        }
+        KEY_EXTERNAL_API_PORT => {
+            let port = normalize_api_port(v).ok_or_else(|| {
+                eprintln!("[api] 拒绝非法端口：{key}={v}（只认 {MIN_API_PORT}–{MAX_API_PORT}）");
+                tf!(i18n::msg::ERR_CMD_SETTINGS_29, p1 = MIN_API_PORT, p2 = MAX_API_PORT)
+            })?;
+            db::set_setting(conn, key, &port)
+        }
+        KEY_EXTERNAL_API_TOKEN => {
+            let token = normalize_api_token(v).ok_or_else(|| {
+                eprintln!("[api] 拒绝非法 token（只认 16–128 位十六进制；空串 = 清掉）");
+                i18n::t(i18n::msg::ERR_CMD_SETTINGS_30).to_string()
+            })?;
+            db::set_setting(conn, key, &token)
+        }
+        KEY_API_STATE_VERSION => {
+            let n = normalize_api_state_version(v)
+                .ok_or_else(|| i18n::t(i18n::msg::ERR_CMD_SETTINGS_31).to_string())?;
+            db::set_setting(conn, key, &n)
+        }
         _ => Err(tf!(i18n::msg::ERR_CMD_SETTINGS_20, key = key)),
     }
 }
@@ -805,6 +911,10 @@ fn apply_side_effects(app: &tauri::AppHandle, key: &str, value: &str) {
                 Err(e) => eprintln!("[appearance] 窗口主题刷新失败（忽略）：{e}"),
             }
         }
+    } else if restarts_external_api(key) {
+        // round98（外部协同 v1）：开关 / 端口改动要立刻生效（起停监听 / 重新绑端口）。
+        // token 不在这里：每个请求现查设置（D3），轮换后下一个请求就生效，不用重启监听。
+        crate::api::sync(app);
     }
 }
 
@@ -1180,7 +1290,119 @@ mod tests {
             assert!(set_setting_impl(&conn, key, "1").is_ok(), "{key} 该能写");
         }
         assert!(KNOWN_KEYS.contains(&features::TEMPLATE_SUGGEST));
-        assert_eq!(KNOWN_KEYS.len(), 59, "E1 的 58 + E1 修复批的 backlog_height");
+        assert_eq!(
+            KNOWN_KEYS.len(),
+            63,
+            "E1 的 58 + E1 修复批的 backlog_height + round98 的 4 个外部协同键（round100 删掉 3 个全局写范围键）"
+        );
+    }
+
+    /// round98：哪些键会让网关重启（`apply_side_effects` 的判定唯一实现在这里）
+    #[test]
+    fn test_restarts_external_api_keys() {
+        assert!(restarts_external_api(KEY_EXTERNAL_API_ENABLED));
+        assert!(restarts_external_api(KEY_EXTERNAL_API_PORT));
+        assert!(!restarts_external_api(KEY_EXTERNAL_API_TOKEN), "token 每请求现查，不用重启");
+        assert!(!restarts_external_api(KEY_API_STATE_VERSION));
+        assert!(!restarts_external_api(KEY_BUDGET));
+    }
+
+    /// round98（外部协同 v1）：4 个新键 —— 默认值 / 坏值回落 / 写侧拒非法
+    #[test]
+    fn test_external_api_settings_defaults_and_validation() {
+        let conn = db::test_conn();
+        let read = |conn: &Connection, key: &str| {
+            get_settings_impl(conn).unwrap().values.get(key).cloned().unwrap_or_default()
+        };
+
+        // 缺键 → 四个默认值
+        assert_eq!(read(&conn, KEY_EXTERNAL_API_ENABLED), "0", "默认关");
+        assert_eq!(read(&conn, KEY_EXTERNAL_API_PORT), "39123");
+        assert_eq!(read(&conn, KEY_EXTERNAL_API_TOKEN), "");
+        assert_eq!(read(&conn, KEY_API_STATE_VERSION), "0");
+
+        // 合法值：落库并读回（端口去空白；token 32 位 hex）
+        set_setting_impl(&conn, KEY_EXTERNAL_API_ENABLED, "1").unwrap();
+        set_setting_impl(&conn, KEY_EXTERNAL_API_PORT, " 40000 ").unwrap();
+        set_setting_impl(&conn, KEY_EXTERNAL_API_TOKEN, "0123456789abcdef0123456789abcdef").unwrap();
+        set_setting_impl(&conn, KEY_API_STATE_VERSION, "7").unwrap();
+        assert_eq!(read(&conn, KEY_EXTERNAL_API_ENABLED), "1");
+        assert_eq!(read(&conn, KEY_EXTERNAL_API_PORT), "40000");
+        assert_eq!(
+            read(&conn, KEY_EXTERNAL_API_TOKEN),
+            "0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(read(&conn, KEY_API_STATE_VERSION), "7");
+
+        // 非法直写：拒，且不覆盖已存的好值
+        for (key, bad) in [
+            (KEY_EXTERNAL_API_ENABLED, "2"),
+            (KEY_EXTERNAL_API_ENABLED, "true"),
+            (KEY_EXTERNAL_API_PORT, "1023"),
+            (KEY_EXTERNAL_API_PORT, "65536"),
+            (KEY_EXTERNAL_API_PORT, "abc"),
+            (KEY_EXTERNAL_API_TOKEN, "zz"),
+            (KEY_EXTERNAL_API_TOKEN, "0123456789abcde"),
+            (KEY_API_STATE_VERSION, "-1"),
+        ] {
+            assert!(set_setting_impl(&conn, key, bad).is_err(), "{key}={bad} 该被拒");
+        }
+        assert_eq!(read(&conn, KEY_EXTERNAL_API_PORT), "40000", "拒写不能把旧值抹掉");
+        assert_eq!(
+            read(&conn, KEY_EXTERNAL_API_TOKEN),
+            "0123456789abcdef0123456789abcdef"
+        );
+
+        // 空 token = 清掉（下次开启时重生成）；读回空串
+        set_setting_impl(&conn, KEY_EXTERNAL_API_TOKEN, "").unwrap();
+        assert_eq!(read(&conn, KEY_EXTERNAL_API_TOKEN), "");
+
+        // 绕过写侧直接塞垃圾 → 读侧回默认（免得坏 token 把网关锁死）
+        db::set_setting(&conn, KEY_EXTERNAL_API_PORT, "99999").unwrap();
+        db::set_setting(&conn, KEY_EXTERNAL_API_TOKEN, "不是 hex").unwrap();
+        assert_eq!(read(&conn, KEY_EXTERNAL_API_PORT), "39123");
+        assert_eq!(read(&conn, KEY_EXTERNAL_API_TOKEN), "");
+    }
+
+    /// round100：全局写范围 3 键已删（迁移 013）；规范化器留着给 token 范围用。
+    #[test]
+    fn test_external_api_global_scope_keys_removed() {
+        let conn = db::test_conn();
+        assert_eq!(KNOWN_KEYS.len(), 63, "删掉 3 个全局写范围键");
+        for key in [
+            "external_api_write_categories",
+            "external_api_allow_new_category",
+            "external_api_allow_uncategorized",
+        ] {
+            assert!(!KNOWN_KEYS.contains(&key), "旧键不能再登记：{key}");
+            assert!(set_setting_impl(&conn, key, "1").is_err(), "旧键不能再写：{key}");
+            assert!(
+                !get_settings_impl(&conn).unwrap().values.contains_key(key),
+                "旧键不能再回给前端：{key}"
+            );
+        }
+
+        // 规范化器（token 范围共用）：trim / 去重 / 顺序保留；坏值一律 None
+        assert_eq!(
+            normalize_api_write_categories(" [\" 学业 OS \", \"工作\", \"学业 OS\"] ").unwrap(),
+            "[\"学业 OS\",\"工作\"]"
+        );
+        assert_eq!(normalize_api_write_categories("[]").unwrap(), "[]");
+        for bad in [
+            "不是JSON",
+            "\"学业 OS\"",
+            "[1,2]",
+            "[\"\"]",
+            "[\"   \"]",
+            &format!("[\"{}\"]", "x".repeat(41)),
+        ] {
+            assert!(normalize_api_write_categories(bad).is_none(), "{bad} 该被拒");
+        }
+        let many = format!(
+            "[{}]",
+            (0..201).map(|i| format!("\"c{i}\"")).collect::<Vec<_>>().join(",")
+        );
+        assert!(normalize_api_write_categories(&many).is_none(), "超过 200 项该拒");
     }
 
     /// round82（3.1c₂ · 绑-08…10）：键位覆盖（JSON）—— 缺键 / 坏 JSON / 结构不对三态；未知 id 由前端逐条回落

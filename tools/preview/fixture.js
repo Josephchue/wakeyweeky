@@ -762,6 +762,12 @@ const sanityState = {
   nightEnd: "06:00",
   // round82（3.1c₂ · 绑-08）：用户键位覆盖（JSON；缺 = 全默认 —— 与真后端同形）
   keyBindings: "{}",
+  // round98（外部协同 v1）：只读网关 —— 平时关；开启时若 token 空，假后端也照真后端「生成一个」
+  externalApiEnabled: false,
+  externalApiPort: 39123,
+  externalApiToken: "",
+  // round99（外部协同 v2）：token 列表（假数据；形状与真后端 `ApiToken` 的 camelCase 一致）
+  apiTokens: [],
   // round81（3.1c₁ · 深-03）：界面语言**档位**（`system` = 跟随系统，默认）；
   // `--locale en` 那跑预置成 `en`（矩阵/英文断言靠它）
   uiLocale: window.__LOCALE === "en" ? "en" : "system",
@@ -791,6 +797,33 @@ window.__TEMPLATES = templateState;
 window.__FIX = FIX;
 /** 测试可拨的假时钟（C7 提醒判到点靠它）；null = 用真时钟 */
 window.__FAKE_NOW = null;
+
+// round100：token 的默认标签 `新建 token N` / `New token N`（与 Rust 同口径：最小未用编号）
+let apiTokenSeq = 0;
+const defaultTokenLabel = (n) =>
+  window.__LOCALE === "en" ? `New token ${n}` : `新建 token ${n}`;
+function nextDefaultTokenLabel() {
+  const used = new Set(sanityState.apiTokens.map((t) => t.label));
+  for (let n = 1; n <= 9999; n++) {
+    const candidate = defaultTokenLabel(n);
+    if (!used.has(candidate)) return candidate;
+  }
+  return defaultTokenLabel(9999);
+}
+/** 假 token 行的公共形状（写范围默认 = 只勾未分类，照真后端）。 */
+function fakeTokenRow(label, createdAt) {
+  return {
+    id: `tk-${++apiTokenSeq}`,
+    label,
+    token: "a1b2c3d4e5f60718293a4b5c6d7e8f90", // privacy-scan:allow —— 假数据
+    createdAt,
+    lastUsedAt: null,
+    revokedAt: null,
+    writeCategories: [],
+    allowNewCategory: false,
+    allowUncategorized: true,
+  };
+}
 
 function localDayStart(sec) {
   const d = new Date(sec * 1000);
@@ -2040,6 +2073,15 @@ window.__TAURI_INTERNALS__ = {
           night_end: sanityState.nightEnd,
           // round82（3.1c₂ · 绑-08）：键位覆盖（假后端只存；结构校验在 Rust 单测）
           key_bindings: sanityState.keyBindings,
+          // round98（外部协同 v1）：四键（与真后端同形；token 平时为空）
+          external_api_enabled: sanityState.externalApiEnabled ? "1" : "0",
+          external_api_port: String(sanityState.externalApiPort),
+          external_api_token: sanityState.externalApiToken,
+          api_state_version: "0",
+          // round99（外部协同 v2）：写范围三键（假后端只存；值域校验在 Rust 单测）
+          external_api_write_categories: sanityState.externalApiWriteCategories,
+          external_api_allow_new_category: sanityState.externalApiAllowNewCategory ? "1" : "0",
+          external_api_allow_uncategorized: sanityState.externalApiAllowUncategorized ? "1" : "0",
           // round64（C10）：15 个功能开关（布尔全开 → "1"）+ 模板建议 JSON
           ...Object.fromEntries(
             Object.entries(sanityState.features).map(([k, on]) => [k, on ? "1" : "0"]),
@@ -2053,6 +2095,61 @@ window.__TAURI_INTERNALS__ = {
           ui_locale: sanityState.uiLocale,
         },
       };
+    }
+    // round98（外部协同 v1）：设置页要的两条命令（假后端只回状态，不真起服务）
+    if (cmd === "external_api_status") {
+      return {
+        running: sanityState.externalApiEnabled,
+        port: sanityState.externalApiPort,
+        error: null,
+      };
+    }
+    if (cmd === "external_api_rotate_token") {
+      // round100：轮换 = 删光 + 新建一条（默认标签 + 默认范围，照真后端）
+      sanityState.apiTokens.length = 0;
+      const row = fakeTokenRow(nextDefaultTokenLabel(), 1790006500);
+      sanityState.apiTokens.push(row);
+      sanityState.externalApiToken = row.token;
+      window.__API_ROTATED = (window.__API_ROTATED || 0) + 1;
+      return row.token;
+    }
+    if (cmd === "external_api_tokens") {
+      return sanityState.apiTokens.map((t) => ({ ...t }));
+    }
+    if (cmd === "external_api_create_token") {
+      const label = String(args?.label ?? "").trim() || nextDefaultTokenLabel();
+      const row = fakeTokenRow(label, 1790006600 + sanityState.apiTokens.length);
+      const cats = Array.isArray(args?.writeCategories)
+        ? args.writeCategories.map((c) => String(c).trim()).filter((c) => c.length > 0)
+        : [];
+      row.writeCategories = [...new Set(cats)];
+      row.allowNewCategory = args?.allowNewCategory === true;
+      row.allowUncategorized = args?.allowUncategorized !== false;
+      sanityState.apiTokens.push(row);
+      sanityState.externalApiToken = row.token;
+      return { ...row };
+    }
+    if (cmd === "external_api_update_token_scope") {
+      const id = String(args?.id ?? "");
+      const row = sanityState.apiTokens.find((t) => t.id === id);
+      if (!row) throw new Error("假后端：token not found");
+      const cats = Array.isArray(args?.writeCategories)
+        ? args.writeCategories.map((c) => String(c).trim()).filter((c) => c.length > 0)
+        : row.writeCategories;
+      row.writeCategories = [...new Set(cats)];
+      row.allowNewCategory = args?.allowNewCategory === true;
+      row.allowUncategorized = args?.allowUncategorized === true;
+      return { ...row };
+    }
+    if (cmd === "external_api_revoke_token") {
+      const id = String(args?.id ?? "");
+      const at = sanityState.apiTokens.findIndex((t) => t.id === id);
+      if (at < 0) return false;
+      sanityState.apiTokens.splice(at, 1);
+      sanityState.externalApiToken = sanityState.apiTokens.length
+        ? sanityState.apiTokens[sanityState.apiTokens.length - 1].token
+        : "";
+      return true;
     }
     if (cmd === "set_setting") {
       // round54（BQ 断言用）：让**这一次**写设置失败（模拟“保存失败 → 控件该拨回去”）—— 用完即失效；
@@ -2117,6 +2214,21 @@ window.__TAURI_INTERNALS__ = {
       if (args?.key === "night_end") sanityState.nightEnd = String(args?.value).trim();
       // round82（3.1c₂ · 绑-08）：键位覆盖（假后端只存，结构校验在 Rust 单测）
       if (args?.key === "key_bindings") sanityState.keyBindings = String(args?.value ?? "{}");
+      // round98（外部协同 v1）：开关 / 端口 / token —— 开启时没有 token 就生成一个（照真后端）
+      if (args?.key === "external_api_enabled") {
+        sanityState.externalApiEnabled = String(args?.value) === "1";
+        if (sanityState.externalApiEnabled && sanityState.apiTokens.length === 0) {
+          // 照真后端：开启但一条 token 都没有 → 建一条（默认标签 + 默认范围）
+          const row = fakeTokenRow(nextDefaultTokenLabel(), 1790006400);
+          sanityState.apiTokens.push(row);
+          sanityState.externalApiToken = row.token;
+        }
+      }
+      if (args?.key === "external_api_port") {
+        const port = Number(args?.value);
+        if (Number.isFinite(port) && port >= 1024 && port <= 65535) sanityState.externalApiPort = port;
+      }
+      if (args?.key === "external_api_token") sanityState.externalApiToken = String(args?.value ?? "");
       // round81（3.1c₁）：时间 / 日期格式（假后端只存，值域校验在 Rust 单测）
       if (args?.key === "time_format") sanityState.timeFormat = String(args?.value).trim();
       if (args?.key === "date_format") sanityState.dateFormat = String(args?.value).trim();

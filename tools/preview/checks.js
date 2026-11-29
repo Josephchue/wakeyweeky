@@ -11914,11 +11914,11 @@ function domChecks() {
           !!pop.getAttribute("aria-labelledby") &&
           !!document.querySelector(".overlay-backdrop");
         const navs = [...pop.querySelectorAll(".nav-btn")].map((n) => (n.textContent ?? "").trim());
-        const wantGroups = ["主题与颜色", "字号与密度", "时间轴", "提醒与控制", "更多"];
+        const wantGroups = ["主题与颜色", "字号与密度", "时间轴", "提醒与控制", "外部协同", "更多"];
         const groupsOk = JSON.stringify(navs) === JSON.stringify(wantGroups);
         const groupIds = [...pop.querySelectorAll(".group")].map((g) => g.id);
         const idsOk = JSON.stringify(groupIds) ===
-          JSON.stringify(["settings-group-theme", "settings-group-density", "settings-group-timeline", "settings-group-alert", "settings-group-more"]);
+          JSON.stringify(["settings-group-theme", "settings-group-density", "settings-group-timeline", "settings-group-alert", "settings-group-api", "settings-group-more"]);
         // 「更多」默认收起：子区折叠钮和内容都不该在 DOM 里
         const moreOpen = pop.querySelector(".more-toggle")?.getAttribute("aria-expanded") === "true";
         const subClosed = pop.querySelectorAll(".sub-toggle").length === 0 && !pop.querySelector(".feature-row");
@@ -12127,7 +12127,8 @@ function domChecks() {
         document.querySelector(".sanity-pop .close")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
         await settle(20);
         window.__DIAG.push(`r78键③ 前=${before} 后=${after} 导航=${nav}`);
-        return !before && after && nav === 5;
+        // round98：第 6 组「外部协同」加进来（5 → 6）
+        return !before && after && nav === 6;
       },
     ],
     [
@@ -17781,6 +17782,436 @@ function domChecks() {
         await e1SetPreset("default");
         window.__DIAG.push(`E1F⑪ 周不变=${weekStable} 顺序=${order} 档=${preset}`);
         return weekStable && order === "week-nav,views,edit,settings" && preset === "custom";
+      },
+    ],
+
+    // ===== round98（外部协同 v1）/ round99（v2）：设置页的网关 / token / 写范围 =====
+    [
+      "round98 ①：设置第 6 组「外部协同」在；默认关 / token 列表空 / 没有复制按钮",
+      async () => {
+        await press("Escape");
+        await press("Escape");
+        document.querySelector(".sanity-gear")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+        await settle(30);
+        const pop = document.querySelector(".sanity-pop");
+        const group = pop?.querySelector("#settings-group-api");
+        if (!group) return false;
+        const toggle = group.querySelector(".api-enabled");
+        const state = group.querySelector(".api-status")?.getAttribute("data-api-state");
+        const rows = group.querySelectorAll(".api-token-row").length;
+        const copy = group.querySelector(".api-copy");
+        const empty = !!group.querySelector(".api-tokens-empty");
+        const navHasIt = [...pop.querySelectorAll(".nav-btn")].some(
+          (n) => (n.textContent ?? "").trim() === "外部协同",
+        );
+        window.__DIAG.push(
+          `r99① group=${!!group} nav=${navHasIt} toggle=${!!toggle} 选中=${toggle?.checked} state=${state} 行=${rows} 空提示=${empty} copy=${!!copy}`,
+        );
+        return (
+          navHasIt &&
+          !!toggle &&
+          toggle.checked === false &&
+          state === "off" &&
+          rows === 0 &&
+          empty &&
+          !copy
+        );
+      },
+    ],
+    [
+      "round98 ②：打开开关 → 写 enabled=1、状态=监听中、token 列表自动出现一条（复制可用）",
+      async () => {
+        const group = document.querySelector("#settings-group-api");
+        const toggle = group?.querySelector(".api-enabled");
+        if (!toggle) return false;
+        toggle.click();
+        await settle(120);
+        const status = group.querySelector(".api-status");
+        const state = status?.getAttribute("data-api-state");
+        const text = status?.textContent ?? "";
+        const rows = group.querySelectorAll(".api-token-row").length;
+        const first = group.querySelector('.api-token-row');
+        const copy = first?.querySelector(".api-copy");
+        const tok = first?.querySelector(".api-token");
+        window.__DIAG.push(
+          `r99② fake开=${window.__SANITY_STATE.externalApiEnabled} 写=${JSON.stringify(window.__LAST_SETTING)} state=${state} text=${text} 行=${rows} token空=${tok?.getAttribute("data-empty")} copy禁=${copy?.disabled}`,
+        );
+        return (
+          window.__SANITY_STATE.externalApiEnabled === true &&
+          window.__LAST_SETTING?.[0] === "external_api_enabled" &&
+          window.__LAST_SETTING?.[1] === "1" &&
+          state === "running" &&
+          text.includes("39123") &&
+          rows === 1 &&
+          tok?.getAttribute("data-empty") === "0" &&
+          copy?.disabled === false
+        );
+      },
+    ],
+    [
+      "round98 ③：显示明文后「复制」—— Clipboard 拒了就退 textarea+execCommand，复制到的就是这一行的 token",
+      async () => {
+        const group = document.querySelector("#settings-group-api");
+        const row = group?.querySelector('.api-token-row');
+        const token = window.__SANITY_STATE.apiTokens[0]?.token;
+        row?.querySelector(".api-reveal")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+        await settle(20);
+        const shown = row?.querySelector(".api-token")?.textContent ?? "";
+        const revealed = row?.querySelector(".api-token")?.getAttribute("data-revealed");
+
+        const origClip = navigator.clipboard;
+        const origExec = document.execCommand;
+        let copied = null;
+        try {
+          Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
+          document.execCommand = (cmd) => {
+            if (cmd !== "copy") return false;
+            copied = document.activeElement?.value ?? null;
+            return true;
+          };
+          row?.querySelector(".api-copy")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+          await settle(30);
+        } finally {
+          Object.defineProperty(navigator, "clipboard", { value: origClip, configurable: true });
+          document.execCommand = origExec;
+        }
+        const toast = [...document.querySelectorAll(".toast")]
+          .map((n) => n.textContent ?? "")
+          .join(" | ");
+        window.__DIAG.push(
+          `r99③ revealed=${revealed} 明文对=${shown === token} copied对=${copied === token} toast=${toast}`,
+        );
+        return revealed === "1" && shown === token && copied === token && toast.includes("已复制");
+      },
+    ],
+    [
+      "round98 ③b：Clipboard 首选路径成功 → 只调 writeText、不碰 execCommand",
+      async () => {
+        const group = document.querySelector("#settings-group-api");
+        const row = group?.querySelector('.api-token-row');
+        const token = window.__SANITY_STATE.apiTokens[0]?.token;
+        const origDesc = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+        const origExec = document.execCommand;
+        let written = null;
+        let execCalls = 0;
+        try {
+          Object.defineProperty(navigator, "clipboard", {
+            value: { writeText: async (text) => { written = text; } },
+            configurable: true,
+          });
+          document.execCommand = () => {
+            execCalls++;
+            return false;
+          };
+          row?.querySelector(".api-copy")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+          await settle(30);
+        } finally {
+          if (origDesc) Object.defineProperty(navigator, "clipboard", origDesc);
+          document.execCommand = origExec;
+        }
+        const toast = [...document.querySelectorAll(".toast")]
+          .map((n) => n.textContent ?? "")
+          .join(" | ");
+        window.__DIAG.push(
+          `r99③b writeText对=${written === token} execCalls=${execCalls} toast=${toast}`,
+        );
+        return written === token && execCalls === 0 && toast.includes("已复制");
+      },
+    ],
+    [
+      "round98 ④：复制两级都失败 → 自动露明文 + 提示手动复制（不假装成功）",
+      async () => {
+        const group = document.querySelector("#settings-group-api");
+        const row = group?.querySelector('.api-token-row');
+        if (row?.querySelector(".api-token")?.getAttribute("data-revealed") === "1") {
+          row.querySelector(".api-reveal")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+          await settle(10);
+        }
+        const origClip = navigator.clipboard;
+        const origExec = document.execCommand;
+        try {
+          Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
+          document.execCommand = () => false;
+          row?.querySelector(".api-copy")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+          await settle(30);
+        } finally {
+          Object.defineProperty(navigator, "clipboard", { value: origClip, configurable: true });
+          document.execCommand = origExec;
+        }
+        const revealed = row?.querySelector(".api-token")?.getAttribute("data-revealed");
+        const toast = [...document.querySelectorAll(".toast")]
+          .map((n) => n.textContent ?? "")
+          .join(" | ");
+        window.__DIAG.push(`r99④ revealed=${revealed} toast=${toast}`);
+        return revealed === "1" && toast.includes("手动选中");
+      },
+    ],
+    [
+      "round100 ⑤：新建走初始化面板（名称 + 未分类默认勾）→ 列表多一行；删除后整行消失（不留已吊销）",
+      async () => {
+        const group = document.querySelector("#settings-group-api");
+        const before = window.__SANITY_STATE.apiTokens.length;
+        group?.querySelector(".api-create-token")?.click();
+        await settle(30);
+        const panel = group?.querySelector("[data-new-panel='1']");
+        if (!panel) return false;
+        const uncat = panel.querySelector("[data-category='__uncategorized__'] input");
+        const uncatDefault = uncat?.checked === true;
+
+        const label = panel.querySelector(".api-new-label");
+        label.value = "学业OS";
+        label.dispatchEvent(new Event("input", { bubbles: true }));
+        await settle(10);
+        const named = panel.querySelector(
+          ".api-chip:not([data-category='__uncategorized__']) input",
+        );
+        const namedName = named?.closest(".api-chip")?.getAttribute("data-category") ?? null;
+        named?.click();
+        await settle(10);
+        panel.querySelector(".api-new-submit")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+        await settle(80);
+
+        const after = window.__SANITY_STATE.apiTokens.length;
+        const created = window.__SANITY_STATE.apiTokens[after - 1] ?? null;
+        const row = group?.querySelector(`.api-token-row[data-token-id="${created?.id}"]`);
+        const labelShown = row?.querySelector(".api-token-name")?.textContent?.trim();
+        const summary = row?.querySelector(".api-scope-summary");
+        const cats = summary?.getAttribute("data-scope-cats") ?? "";
+        const uncatOn = summary?.getAttribute("data-scope-uncat");
+        const createdUncat = created?.allowUncategorized === true;
+
+        // 删除：确认后整行消失（不是变灰 / 打「已吊销」）
+        row?.querySelector(".api-delete")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+        await settle(40);
+        const confirm = document.querySelector(".confirm-panel");
+        if (!confirm) return false;
+        confirm.querySelector(".confirm-danger")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+        await settle(80);
+
+        const gone = !group?.querySelector(`.api-token-row[data-token-id="${created?.id}"]`);
+        const rowsNow = group?.querySelectorAll(".api-token-row").length ?? -1;
+        const toast = [...document.querySelectorAll(".toast")]
+          .map((n) => n.textContent ?? "")
+          .join(" | ");
+        window.__DIAG.push(
+          `r100⑤ 行 ${before}→${after}→${rowsNow} 标签=${labelShown} 未分类默认=${uncatDefault} 落库未分类=${createdUncat} 摘要未分类=${uncatOn} 摘要分类=${cats} 删净=${gone} toast=${toast}`,
+        );
+        return (
+          after === before + 1 &&
+          labelShown === "学业OS" &&
+          uncatDefault &&
+          createdUncat &&
+          uncatOn === "1" &&
+          (namedName ? cats.includes(namedName) : true) &&
+          gone &&
+          rowsNow === before &&
+          toast.includes("已删除")
+        );
+      },
+    ],
+    [
+      "round98 ⑥：data-changed —— api 来源静默重拉；legacy 来源沿用旧提示",
+      async () => {
+        const before = (window.__DBG || []).length;
+        window.__emitEvent("data-changed", {
+          batchId: null,
+          weeks: [],
+          tasks: [],
+          source: "api",
+        });
+        await settle(80);
+        const after = (window.__DBG || []).length;
+        const apiToast = [...document.querySelectorAll(".toast")]
+          .map((n) => n.textContent ?? "")
+          .join(" | ");
+        const silent = !apiToast.includes("检测到外部改动");
+
+        window.__emitEvent("data-changed", {
+          batchId: null,
+          weeks: [],
+          tasks: [],
+          source: "legacy",
+        });
+        await settle(80);
+        const legacyToast = [...document.querySelectorAll(".toast")]
+          .map((n) => n.textContent ?? "")
+          .join(" | ");
+        window.__DIAG.push(
+          `r99⑥ list_blocks ${before}→${after} api静默=${silent} 旧提示=${legacyToast.includes("检测到外部改动")}`,
+        );
+        return after > before && silent && legacyToast.includes("检测到外部改动");
+      },
+    ],
+    [
+      "round100 ⑦：写范围按 token —— 未分类默认勾 / 可取消 / 允许新建；改 A 不动 B",
+      async () => {
+        const group = document.querySelector("#settings-group-api");
+        const state = window.__SANITY_STATE;
+        // 保证有两条 token 可对比（⑤ 删掉了它自己那条）
+        if (state.apiTokens.length < 2) {
+          group?.querySelector(".api-create-token")?.click();
+          await settle(30);
+          const panel = group?.querySelector("[data-new-panel='1']");
+          const label = panel?.querySelector(".api-new-label");
+          if (!panel || !label) return false;
+          label.value = "茶话会";
+          label.dispatchEvent(new Event("input", { bubbles: true }));
+          await settle(10);
+          panel.querySelector(".api-new-submit")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+          await settle(80);
+        }
+        const [a, b] = state.apiTokens.slice(-2);
+        if (!a || !b) return false;
+        const beforeB = JSON.stringify(state.apiTokens.find((t) => t.id === b.id));
+
+        const rowA = group.querySelector(`.api-token-row[data-token-id="${a.id}"]`);
+        rowA?.querySelector(".api-scope-toggle")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+        await settle(20);
+        const panelA = rowA?.querySelector(".api-scope-panel");
+        if (!panelA) return false;
+        const uncat = panelA.querySelector("[data-category='__uncategorized__'] input");
+        const uncatOn = uncat?.checked === true;
+        const named = panelA.querySelector(
+          ".api-chip:not([data-category='__uncategorized__']) input",
+        );
+        const namedName = named?.closest(".api-chip")?.getAttribute("data-category") ?? null;
+
+        uncat?.click();
+        await settle(60);
+        named?.click();
+        await settle(60);
+        panelA.querySelector(".api-allow-new")?.click();
+        await settle(60);
+
+        const afterA = state.apiTokens.find((t) => t.id === a.id);
+        const afterB = state.apiTokens.find((t) => t.id === b.id);
+        const hint = panelA.querySelector(".api-scope-hint")?.getAttribute("data-scope-count");
+        window.__DIAG.push(
+          `r100⑦ A未分类 ${uncatOn}→${afterA?.allowUncategorized} 分类=${JSON.stringify(afterA?.writeCategories)} 允许新建=${afterA?.allowNewCategory} 提示=${hint} B不动=${JSON.stringify(afterB) === beforeB}`,
+        );
+        return (
+          uncatOn === true &&
+          afterA?.allowUncategorized === false &&
+          afterA?.allowNewCategory === true &&
+          (namedName ? afterA?.writeCategories.includes(namedName) : true) &&
+          hint === String(afterA?.writeCategories.length ?? -1) &&
+          JSON.stringify(afterB) === beforeB
+        );
+      },
+    ],
+    [
+      "round100.1 ⑧：名称框回车就创建（IME 组合中的 Enter 不算）",
+      async () => {
+        const group = document.querySelector("#settings-group-api");
+        const before = window.__SANITY_STATE.apiTokens.length;
+        group?.querySelector(".api-create-token")?.click();
+        await settle(30);
+        const panel = group?.querySelector("[data-new-panel='1']");
+        const label = panel?.querySelector(".api-new-label");
+        if (!panel || !label) return false;
+        label.value = "回车测试";
+        label.dispatchEvent(new Event("input", { bubbles: true }));
+        await settle(10);
+
+        // 中文输入法选词时的 Enter：不该创建
+        label.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "Enter",
+            isComposing: true,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+        await settle(40);
+        const afterIme = window.__SANITY_STATE.apiTokens.length;
+
+        // 真 Enter：创建
+        label.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+        );
+        await settle(90);
+        const after = window.__SANITY_STATE.apiTokens.length;
+        const created = window.__SANITY_STATE.apiTokens[after - 1] ?? null;
+        const panelGone = !group?.querySelector("[data-new-panel='1']");
+        const rowLabel = group
+          ?.querySelector(`.api-token-row[data-token-id="${created?.id}"] .api-token-name`)
+          ?.textContent?.trim();
+        window.__DIAG.push(
+          `r100.1⑧ IME后=${afterIme} 回车后=${after} 面板关=${panelGone} 标签=${rowLabel}`,
+        );
+        return (
+          afterIme === before &&
+          after === before + 1 &&
+          panelGone &&
+          rowLabel === "回车测试"
+        );
+      },
+    ],
+    [
+      "round100.1 ⑨：只读 token 行首〔只读〕徽标 + 只读 Toast + 四个动作在第二行",
+      async () => {
+        const group = document.querySelector("#settings-group-api");
+        group?.querySelector(".api-create-token")?.click();
+        await settle(30);
+        const panel = group?.querySelector("[data-new-panel='1']");
+        const label = panel?.querySelector(".api-new-label");
+        if (!panel || !label) return false;
+        label.value = "只读测试";
+        label.dispatchEvent(new Event("input", { bubbles: true }));
+        await settle(10);
+        const uncat = panel.querySelector("[data-category='__uncategorized__'] input");
+        if (uncat?.checked !== true) return false;
+        uncat.click(); // 取消「未分类」→ 四框全空 = 只读
+        await settle(10);
+        panel
+          .querySelector(".api-new-submit")
+          ?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+        await settle(90);
+
+        const created = window.__SANITY_STATE.apiTokens.at(-1) ?? null;
+        const row = group?.querySelector(`.api-token-row[data-token-id="${created?.id}"]`);
+        const badge = row?.querySelector(".api-readonly-badge");
+        const rowFlag = row?.getAttribute("data-readonly");
+        const actions = row?.querySelector(".api-token-actions");
+        const btns = actions?.querySelectorAll("button").length ?? -1;
+        const basis = actions ? getComputedStyle(actions).flexBasis : "";
+        const toast = [...document.querySelectorAll(".toast")]
+          .map((n) => n.textContent ?? "")
+          .join(" | ");
+        window.__DIAG.push(
+          `r100.1⑨ 徽标=${badge?.textContent?.trim()} row=${rowFlag} 按钮=${btns} basis=${basis} toast=${toast}`,
+        );
+        return (
+          created?.allowUncategorized === false &&
+          created?.writeCategories.length === 0 &&
+          rowFlag === "1" &&
+          badge?.textContent?.trim() === "只读" &&
+          btns === 4 &&
+          basis === "100%" &&
+          toast.includes("只读")
+        );
+      },
+    ],
+    [
+      "round98 ⑦：关掉开关 → 写 enabled=0、状态回「已关闭」，token 列表仍在",
+      async () => {
+        const group = document.querySelector("#settings-group-api");
+        group?.querySelector(".api-enabled")?.click();
+        await settle(80);
+        const state = group?.querySelector(".api-status")?.getAttribute("data-api-state");
+        const rows = group?.querySelectorAll(".api-token-row").length ?? 0;
+        window.__DIAG.push(
+          `r99⑦b fake关=${window.__SANITY_STATE.externalApiEnabled} 写=${JSON.stringify(window.__LAST_SETTING)} state=${state} 行=${rows}`,
+        );
+        await press("Escape");
+        await settle(20);
+        return (
+          window.__SANITY_STATE.externalApiEnabled === false &&
+          window.__LAST_SETTING?.[0] === "external_api_enabled" &&
+          window.__LAST_SETTING?.[1] === "0" &&
+          state === "off" &&
+          rows >= 2
+        );
       },
     ],
   ];

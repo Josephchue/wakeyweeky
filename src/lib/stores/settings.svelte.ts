@@ -102,6 +102,12 @@ export const prefs = $state<{
   nightStart: string;
   /** round82（3.1c₂ · 淡-11）：夜间时段终点（`HH:MM`，默认 06:00；起 > 止 = 跨天） */
   nightEnd: string;
+  /** round98（外部协同 v1）：本机只读网关开关（默认关） */
+  externalApiEnabled: boolean;
+  /** round98：网关端口（默认 39123；被占时后端会把实际端口写回） */
+  externalApiPort: number;
+  /** round98：Bearer token（空 = 还没生成；开启时自动生成） */
+  externalApiToken: string;
 }>({
   quietUntil: 0,
   quietMorning: "08:00",
@@ -130,6 +136,9 @@ export const prefs = $state<{
   nightDim: true,
   nightStart: "22:00",
   nightEnd: "06:00",
+  externalApiEnabled: false,
+  externalApiPort: 39123,
+  externalApiToken: "",
 });
 
 function applyValues(values: Record<string, string>): void {
@@ -178,6 +187,13 @@ function applyValues(values: Record<string, string>): void {
   prefs.nightDim = switchOn(values["night_dim"], true);
   prefs.nightStart = normalizeNightStart(values["night_start"]);
   prefs.nightEnd = normalizeNightEnd(values["night_end"]);
+  // round98（外部协同 v1）：开关 / 端口 / token —— 后端已归一（坏值回默认），这里只做映射
+  prefs.externalApiEnabled = (values["external_api_enabled"] ?? "0") === "1";
+  const apiPort = Number(values["external_api_port"]);
+  prefs.externalApiPort =
+    Number.isFinite(apiPort) && apiPort >= 1024 && apiPort <= 65535 ? apiPort : 39123;
+  prefs.externalApiToken = values["external_api_token"] ?? "";
+  // round100：写范围不再走设置键 —— 每条 token 自己的范围在 `external_api_tokens` 行上。
   // round82（3.1c₂ · 绑-08）：键位覆盖 —— 逐条回落（坏 JSON / 未知 id / 坏串 / 锁定键 → 回默认）
   initKeymap(values["key_bindings"]);
   applyAppearance({
@@ -291,6 +307,24 @@ export async function saveFeature(key: string, on: boolean): Promise<boolean> {
   }
   prefs.features[key] = on;
   return true;
+}
+
+// ---------------------------------------------------------------- round98：外部协同
+
+/** 开/关本机网关（写失败返回 false；调用方把勾拨回）—— 后端 `set_setting` 的副作用会立即起停监听。 */
+export async function saveExternalApiEnabled(on: boolean): Promise<boolean> {
+  try {
+    await setSetting("external_api_enabled", on ? "1" : "0");
+  } catch {
+    return false;
+  }
+  prefs.externalApiEnabled = on;
+  return true;
+}
+
+/** 轮换后把新 token 放回 store（写库由命令层做；这里只是界面立刻显示新值）。 */
+export function adoptExternalApiToken(token: string): void {
+  prefs.externalApiToken = token;
 }
 
 /** 存模板建议（开关 + 门限；非法值当场拒，写失败返回 false） */

@@ -279,6 +279,8 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("009", include_str!("../migrations/009_templates.sql")),
     ("010", include_str!("../migrations/010_achievements.sql")),
     ("011", include_str!("../migrations/011_repeats.sql")),
+    ("012", include_str!("../migrations/012_api.sql")),
+    ("013", include_str!("../migrations/013_api_token_scope.sql")),
 ];
 
 /// C1.8（R33）临时安排块挂的那个**全局隐藏任务**的固定 id。
@@ -304,7 +306,7 @@ const MAX_TIMESTAMP: i64 = 95_000_000_000;
 
 /// 时段合法性（创建与移动共用）：非负、顺序正确、不超时长上限、不超时间上限。
 /// 先判上限再相减，避免 `end - start` 在极端值上溢出。
-fn validate_range(start_at: i64, end_at: i64) -> Result<(), String> {
+pub(crate) fn validate_range(start_at: i64, end_at: i64) -> Result<(), String> {
     if start_at < 0 || end_at < 0 {
         return Err(i18n::t(i18n::msg::ERR_DB_24).to_string());
     }
@@ -339,6 +341,10 @@ pub fn init(db_path: &Path) -> Result<Connection, String> {
         eprintln!("[db] 开启 WAL 失败（忽略，继续用默认日志模式）：{e}");
     }
     migrate(&conn)?;
+    // round100：清掉降级期间旧版写下的「已吊销」行（新代码只删行，不写 revoked_at）。
+    if let Err(e) = purge_revoked_api_tokens(&conn) {
+        eprintln!("[db] 清理已吊销 token 失败（忽略，继续启动）：{e}");
+    }
     // C3.3：清掉历史遗留的空序列（成员 <2 个）。
     // 成因：删块走外键 CASCADE 清掉成员，但序列本身没人删 → 界面看不见的空壳会一直堆着。
     // 放在启动时做一次，是因为外部工具/旧版本删的块不会再经过我们的删除路径。
@@ -533,6 +539,57 @@ pub fn list_blocks(conn: &Connection, from: i64, to: i64) -> Result<Vec<Block>, 
     Ok(blocks)
 }
 
+// ---------------------------------------------------------------- 外部 API 的只读查询（round98）
+
+/// `events` 表的一行（外部 API `/v1/query/events` 用；不参与渲染 / 备份，`payload` 原样给）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Event {
+    pub id: String,
+    pub block_id: Option<String>,
+    pub event_type: String,
+    pub payload: Option<String>,
+    pub created_at: i64,
+}
+
+/// 按时间窗读事件（**只读**）：左闭右开 `[from, to)`；可选按块过滤；`limit` 由调用方给（契约 500）。
+///
+/// 为什么不用 `record` / 不写库：外部 API 的读路径没有副作用（与 `data_version` 同一个口径）。
+pub fn list_events(
+    conn: &Connection,
+    from: i64,
+    to: i64,
+    block_id: Option<&str>,
+    limit: usize,
+) -> Result<Vec<Event>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, block_id, event_type, payload, created_at FROM events \
+             WHERE created_at >= ?1 AND created_at < ?2 AND (?3 IS NULL OR block_id = ?3) \
+             ORDER BY created_at, rowid LIMIT ?4",
+        )
+        .map_err(|e| tf!(i18n::msg::ERR_DB_51, e = e))?;
+    let rows = stmt
+        .query_map(
+            rusqlite::params![from, to, block_id, limit as i64],
+            |r| {
+                Ok(Event {
+                    id: r.get(0)?,
+                    block_id: r.get(1)?,
+                    event_type: r.get(2)?,
+                    payload: r.get(3)?,
+                    created_at: r.get(4)?,
+                })
+            },
+        )
+        .map_err(|e| tf!(i18n::msg::ERR_DB_52, e = e))?;
+
+    let mut events = Vec::new();
+    for row in rows {
+        events.push(row.map_err(|e| tf!(i18n::msg::ERR_DB_53, e = e))?);
+    }
+    Ok(events)
+}
+
 /// round69（B3）：给这一批块补 `repeat_note`（时间轴上的 `🔁`）。
 ///
 /// 为什么不在 SELECT 里 JOIN：`row_to_block` 服务好几条读路径，改列清单会连带改它们；
@@ -662,6 +719,247 @@ pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<(), Stri
     .map_err(|e| tf!(i18n::msg::ERR_DB_60, e = e))?;
     Ok(())
 }
+
+// ---------------------------------------------------------------- 外部协同（round99）：幂等 + 一 agent 一 token
+//
+// 两张表都**不进撤销快照**（`SNAPSHOT_TABLES` 不加它们）—— 理由见 `migrations/012_api.sql` 的头注。
+// 本节的错误串一律**英文技术详情**：它们只出现在网关 500 日志与设置页的技术行里，
+// 不进 i18n 文案（与 round98 的 `绑定失败 / 读重复规则` 同一口径）。
+
+/// 一条 token 的写范围（round100；存在 `api_tokens` 行上）。
+///
+/// CSV 里的三列别处不用 —— 收成一个结构体，`insert_api_token` 才不用 8 个参数（clippy 也会红）。
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiTokenScope {
+    /// 这条 token 能写的命名分类（空 = 不写命名分类）。
+    pub write_categories: Vec<String>,
+    /// `write:new-category`：允许创建库里还没有的分类。
+    pub allow_new_category: bool,
+    /// `write:uncategorized`：允许写未分类任务（设置页里就是 chips 的「未分类」）。
+    pub allow_uncategorized: bool,
+}
+
+/// `api_tokens` 的一行（设置页列表 / 鉴权 / 审计归属共用）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiToken {
+    pub id: String,
+    pub label: String,
+    /// 明文 token（与 v1 的 settings 口径一致；设置页可复制，备份会带走 → 泄露按条删除）
+    pub token: String,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+    /// round100 起不再写：列保留是为了 1.3.0 能降级回 1.2.0；新代码只列 `IS NULL` 的行，
+    /// 启动时还会把非空行清掉（见 `purge_revoked_api_tokens`）。
+    pub revoked_at: Option<i64>,
+    /// round100（per-token 写范围）：这条 token 自己的范围（JSON 里平铺成 writeCategories 等）。
+    #[serde(flatten)]
+    pub scope: ApiTokenScope,
+}
+
+fn row_to_api_token(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApiToken> {
+    // 坏 JSON 一律按「空范围」读（失败方向收紧；写侧已归一化，坏值只可能来自手改库）。
+    let raw: String = r.get(6)?;
+    Ok(ApiToken {
+        id: r.get(0)?,
+        label: r.get(1)?,
+        token: r.get(2)?,
+        created_at: r.get(3)?,
+        last_used_at: r.get(4)?,
+        revoked_at: r.get(5)?,
+        scope: ApiTokenScope {
+            write_categories: serde_json::from_str(&raw).unwrap_or_default(),
+            allow_new_category: r.get::<_, i64>(7)? != 0,
+            allow_uncategorized: r.get::<_, i64>(8)? != 0,
+        },
+    })
+}
+
+const API_TOKEN_COLS: &str =
+    "id, label, token, created_at, last_used_at, revoked_at, write_categories, allow_new_category, allow_uncategorized";
+
+/// 设置页要显示的 token（**只列有效行**；已吊销的由迁移 / 启动清理掉，不会再出现）。
+pub fn list_api_tokens(conn: &Connection) -> Result<Vec<ApiToken>, String> {
+    let sql = format!(
+        "SELECT {API_TOKEN_COLS} FROM api_tokens WHERE revoked_at IS NULL ORDER BY created_at, id"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| format!("list api tokens: {e}"))?;
+    let rows = stmt
+        .query_map([], row_to_api_token)
+        .map_err(|e| format!("list api tokens: {e}"))?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| format!("list api tokens: {e}"))
+}
+
+/// 还有效的 token（`revoked_at IS NULL`）。鉴权只看这一组。
+pub fn active_api_tokens(conn: &Connection) -> Result<Vec<ApiToken>, String> {
+    let sql = format!(
+        "SELECT {API_TOKEN_COLS} FROM api_tokens WHERE revoked_at IS NULL ORDER BY created_at, id"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| format!("active api tokens: {e}"))?;
+    let rows = stmt
+        .query_map([], row_to_api_token)
+        .map_err(|e| format!("active api tokens: {e}"))?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| format!("active api tokens: {e}"))
+}
+
+pub fn load_api_token(conn: &Connection, id: &str) -> Result<Option<ApiToken>, String> {
+    let sql = format!("SELECT {API_TOKEN_COLS} FROM api_tokens WHERE id = ?1");
+    conn.query_row(&sql, [id], row_to_api_token)
+        .optional()
+        .map_err(|e| format!("load api token: {e}"))
+}
+
+/// 追加一条 token（`token` 由调用方生成；`label` 已由调用方 trim 过；分类已归一化）。
+pub fn insert_api_token(
+    conn: &Connection,
+    id: &str,
+    label: &str,
+    token: &str,
+    scope: &ApiTokenScope,
+    at: i64,
+) -> Result<ApiToken, String> {
+    let cats = serde_json::to_string(&scope.write_categories).unwrap_or_else(|_| "[]".to_string());
+    conn.execute(
+        "INSERT INTO api_tokens
+           (id, label, token, created_at, write_categories, allow_new_category, allow_uncategorized)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        rusqlite::params![
+            id,
+            label,
+            token,
+            at,
+            cats,
+            i64::from(scope.allow_new_category),
+            i64::from(scope.allow_uncategorized)
+        ],
+    )
+    .map_err(|e| format!("insert api token: {e}"))?;
+    load_api_token(conn, id)?.ok_or_else(|| "insert api token: row vanished".to_string())
+}
+
+/// 改一条 token 的写范围（幂等）；返回更新后的行，行不存在 → `None`（调用方回 404）。
+pub fn update_api_token_scope(
+    conn: &Connection,
+    id: &str,
+    scope: &ApiTokenScope,
+) -> Result<Option<ApiToken>, String> {
+    let cats = serde_json::to_string(&scope.write_categories).unwrap_or_else(|_| "[]".to_string());
+    let changed = conn
+        .execute(
+            "UPDATE api_tokens
+                SET write_categories = ?2, allow_new_category = ?3, allow_uncategorized = ?4
+              WHERE id = ?1 AND revoked_at IS NULL",
+            rusqlite::params![
+                id,
+                cats,
+                i64::from(scope.allow_new_category),
+                i64::from(scope.allow_uncategorized)
+            ],
+        )
+        .map_err(|e| format!("update token scope: {e}"))?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    load_api_token(conn, id)
+}
+
+/// 删除一条 token（round100：吊销 = 删行）。返回是否真的删掉。
+pub fn delete_api_token(conn: &Connection, id: &str) -> Result<bool, String> {
+    let changed = conn
+        .execute("DELETE FROM api_tokens WHERE id = ?1", [id])
+        .map_err(|e| format!("delete api token: {e}"))?;
+    Ok(changed > 0)
+}
+
+/// 删光所有 token（「全部作废」的语义）。返回删除条数。
+pub fn delete_all_api_tokens(conn: &Connection) -> Result<usize, String> {
+    conn.execute("DELETE FROM api_tokens", [])
+        .map_err(|e| format!("delete all api tokens: {e}"))
+}
+
+/// 清掉 1.2.0 降级期间可能写下的「已吊销」行（新代码不写 `revoked_at`；启动时跑一次）。
+pub fn purge_revoked_api_tokens(conn: &Connection) -> Result<usize, String> {
+    conn.execute("DELETE FROM api_tokens WHERE revoked_at IS NOT NULL", [])
+        .map_err(|e| format!("purge revoked api tokens: {e}"))
+}
+
+/// 已吊销行是否还在（单测用；正式路径不读这个口径）。
+#[cfg(test)]
+fn count_revoked_api_tokens(conn: &Connection) -> i64 {
+    conn.query_row(
+        "SELECT COUNT(*) FROM api_tokens WHERE revoked_at IS NOT NULL",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap_or(0)
+}
+
+/// 记一次使用时间（**节流**：`last_used_at` 太新就不写，免得每个请求都写库）。
+/// 返回是否真的写了。
+pub fn touch_api_token(conn: &Connection, id: &str, at: i64, min_gap: i64) -> Result<bool, String> {
+    let changed = conn
+        .execute(
+            "UPDATE api_tokens SET last_used_at = ?2
+             WHERE id = ?1 AND (last_used_at IS NULL OR last_used_at < ?2 - ?3)",
+            rusqlite::params![id, at, min_gap],
+        )
+        .map_err(|e| format!("touch api token: {e}"))?;
+    Ok(changed > 0)
+}
+
+/// 幂等表的一行：首次响应的指纹 + 状态码 + 原始 body。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApiIdempotency {
+    pub fingerprint: String,
+    pub status: u16,
+    pub response: String,
+}
+
+pub fn get_api_idempotency(conn: &Connection, key: &str) -> Result<Option<ApiIdempotency>, String> {
+    conn.query_row(
+        "SELECT fingerprint, status, response FROM api_idempotency WHERE key = ?1",
+        [key],
+        |r| {
+            Ok(ApiIdempotency {
+                fingerprint: r.get(0)?,
+                status: u16::try_from(r.get::<_, i64>(1)?).unwrap_or(500),
+                response: r.get(2)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| format!("read idempotency: {e}"))
+}
+
+/// 记录首次响应（同 key 重复写 = 覆盖；调用方只在「首次」时写）。
+pub fn put_api_idempotency(
+    conn: &Connection,
+    key: &str,
+    fingerprint: &str,
+    status: u16,
+    response: &str,
+    at: i64,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO api_idempotency (key, fingerprint, status, response, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(key) DO UPDATE SET fingerprint = excluded.fingerprint,
+           status = excluded.status, response = excluded.response, created_at = excluded.created_at",
+        rusqlite::params![key, fingerprint, i64::from(status), response, at],
+    )
+    .map_err(|e| format!("write idempotency: {e}"))?;
+    Ok(())
+}
+
+/// 清掉早于 `before` 的记录（保留窗 = 契约 `limits.idempotencyRetentionHours`）。返回清了几条。
+pub fn prune_api_idempotency(conn: &Connection, before: i64) -> Result<usize, String> {
+    conn.execute("DELETE FROM api_idempotency WHERE created_at < ?1", [before])
+        .map_err(|e| format!("prune idempotency: {e}"))
+}
+
 
 /// C1.8（R33）：确保那块全局隐藏任务存在（幂等：`INSERT OR IGNORE`，重复调用不会多出一行）
 fn ensure_temp_task(conn: &Connection) -> Result<(), String> {
@@ -1791,6 +2089,117 @@ pub fn final_status_for(start_at: i64, end_at: i64, at: i64) -> Option<&'static 
     }
 }
 
+// ------------------------------------------------ round99：外部写的审计上下文（线程局部）
+
+/// 一次网关写请求的审计上下文 —— 只在**写 worker 线程**上生效（`with_api_audit` 包住执行段）。
+///
+/// 为什么用线程局部而不是给 `record_event` 加参数：`events` 的写入点有十几处（建块 / 删块 /
+/// 标记 / 移动 / 接链…），逐个传参会把「审计」漏在某个分支上；`record_event` 是**唯一写入口**
+/// （迁移 002 + 本文件的 `record_event` 是唯一 INSERT），在它里面合并最稳。
+///
+/// **只放 id / 标签 / 批次号 / 命令名** —— 标题、备注等用户文本永不进 payload（审计不背用户内容）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ApiAuditCtx {
+    /// token 标签（审计归属；D7=A）
+    pub source: String,
+    /// token id 的前 8 位（标签改了也能对上）
+    pub token: String,
+    pub batch_id: String,
+    /// op / 端点名（如 `plan.apply` / `createBlock`）
+    pub command: String,
+    /// 这一批涉及的第一周（可选；目前写路径先留空，`attach_api_affected` 时补）
+    pub week: Option<i64>,
+}
+
+thread_local! {
+    static API_AUDIT: std::cell::RefCell<Option<ApiAuditCtx>> = const { std::cell::RefCell::new(None) };
+}
+
+/// 在审计上下文里跑一段（进入设、出来清 —— 失败 / panic 也不会漏给下一个请求）。
+pub fn with_api_audit<T>(ctx: Option<ApiAuditCtx>, f: impl FnOnce() -> T) -> T {
+    API_AUDIT.with(|slot| *slot.borrow_mut() = ctx);
+    let out = f();
+    API_AUDIT.with(|slot| *slot.borrow_mut() = None);
+    out
+}
+
+fn api_audit_snapshot() -> Option<ApiAuditCtx> {
+    API_AUDIT.with(|slot| slot.borrow().clone())
+}
+
+/// 把上下文合并进事件 payload（`record_event` 的唯一入口调用）。
+fn merge_api_audit(payload: Option<String>) -> Option<String> {
+    let Some(ctx) = api_audit_snapshot() else {
+        return payload;
+    };
+    let mut obj = payload
+        .and_then(|p| serde_json::from_str::<serde_json::Value>(&p).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    obj.insert("api_source".into(), serde_json::json!(ctx.source));
+    obj.insert("api_token".into(), serde_json::json!(ctx.token));
+    obj.insert("batch_id".into(), serde_json::json!(ctx.batch_id));
+    obj.insert("command".into(), serde_json::json!(ctx.command));
+    if let Some(week) = ctx.week {
+        obj.insert("week".into(), serde_json::json!(week));
+    }
+    Some(serde_json::Value::Object(obj).to_string())
+}
+
+/// 写成功后补上 `affected`（一批跨多个 op，执行完才知道最终的 id 列表）。
+///
+/// 只改 `batch_id` 命中、且**确实带审计字段**的事件；返回改了几行。
+/// 上限：前 **50** 个 id + `affectedCount`（200 步的批不至于把 payload 撑爆）。
+pub fn attach_api_affected(
+    conn: &Connection,
+    batch_id: &str,
+    affected: &[String],
+    week: Option<i64>,
+) -> Result<usize, String> {
+    let mut escaped = String::with_capacity(batch_id.len());
+    for ch in batch_id.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    let pattern = format!("%\"batch_id\":\"{escaped}\"%");
+    let mut stmt = conn
+        .prepare("SELECT id, payload FROM events WHERE payload LIKE ?1 ESCAPE '\\'")
+        .map_err(|e| format!("prepare audit rows: {e}"))?;
+    let rows = stmt
+        .query_map([&pattern], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| format!("query audit rows: {e}"))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| format!("read audit rows: {e}"))?;
+    drop(stmt);
+
+    let capped: Vec<&String> = affected.iter().take(50).collect();
+    let mut changed = 0usize;
+    for (id, payload) in rows {
+        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&payload) else {
+            continue;
+        };
+        let Some(obj) = value.as_object_mut() else { continue };
+        obj.insert("affected".into(), serde_json::json!(capped));
+        obj.insert("affectedCount".into(), serde_json::json!(affected.len()));
+        if let Some(week) = week {
+            obj.insert("week".into(), serde_json::json!(week));
+        }
+        // 只改**确实带审计字段**的事件（防御：别把用户行为事件顺手改了）
+        if !obj.contains_key("api_source") {
+            continue;
+        }
+        conn.execute(
+            "UPDATE events SET payload = ?1 WHERE id = ?2",
+            rusqlite::params![serde_json::Value::Object(obj.clone()).to_string(), id],
+        )
+        .map_err(|e| format!("update audit row: {e}"))?;
+        changed += 1;
+    }
+    Ok(changed)
+}
+
 /// 同 `mark_block_done`，但「标 ✓ 的时刻」由调用方给（单测传固定时刻）。
 pub fn mark_block_done_at(conn: &Connection, id: &str, at: i64) -> Result<Block, String> {
     set_block_status(conn, id, "done", Some(at))
@@ -1948,6 +2357,8 @@ fn record_event(
     event_type: &str,
     payload: Option<String>,
 ) -> Result<(), String> {
+    // round99：外部写（网关）在 payload 里带审计字段；用户自己的操作没有上下文 → 原样
+    let payload = merge_api_audit(payload);
     conn.execute(
         "INSERT INTO events (id, block_id, event_type, payload, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -2850,7 +3261,7 @@ fn snap_to_grid(start_at: i64) -> i64 {
     candidate
 }
 
-fn load_block(conn: &Connection, id: &str) -> Result<Option<Block>, String> {
+pub(crate) fn load_block(conn: &Connection, id: &str) -> Result<Option<Block>, String> {
     let sql = format!("SELECT {BLOCK_COLUMNS} FROM blocks WHERE id = ?1");
     conn.query_row(&sql, [id], row_to_block)
         .optional()
@@ -6483,5 +6894,306 @@ mod tests {
             "整理之后活链尾必须还在序列里"
         );
         assert_eq!(seq.id, round2[0].id);
+    }
+}
+
+/// round99（外部协同 v2）：迁移 012 + 两张 API 表的**独立测试模块**。
+///
+/// 为什么另起一个模块：主 `mod tests` 已经 3000+ 行；这一组只关心「迁移 012 与它带来的两张表」，
+/// 与业务读写的测试保持距离（查起来快，也不会互相借状态）。
+#[cfg(test)]
+mod api_store_tests {
+    use super::*;
+
+    /// 只跑到某个版本的老库（模拟「用户停在 round98 的库」）。
+    fn conn_until(version: &str) -> Connection {
+        let conn = Connection::open_in_memory().expect("打开内存库失败");
+        conn.pragma_update(None, "foreign_keys", true).expect("外键");
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+               version TEXT PRIMARY KEY,
+               applied_at INTEGER NOT NULL
+             );",
+        )
+        .expect("建迁移表失败");
+        for (v, sql) in MIGRATIONS {
+            if *v > version {
+                break; // 三位数字版本号，字符串序即版本序
+            }
+            conn.execute_batch(sql).expect("应用迁移失败");
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                rusqlite::params![v, 0],
+            )
+            .expect("记迁移");
+        }
+        conn
+    }
+
+    fn table_exists(conn: &Connection, name: &str) -> bool {
+        conn.query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [name],
+            |_| Ok(true),
+        )
+        .optional()
+        .expect("查 sqlite_master 失败")
+        .unwrap_or(false)
+    }
+
+    /// 新库：012 被执行 → 两张表都在；012 记进 schema_migrations。
+    #[test]
+    fn test_migration_012_creates_api_tables() {
+        let conn = test_conn();
+        assert!(table_exists(&conn, "api_idempotency"), "幂等表必须存在");
+        assert!(table_exists(&conn, "api_tokens"), "token 表必须存在");
+        let applied: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM schema_migrations WHERE version = '012'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(applied, 1, "012 只记一次");
+        assert_eq!(
+            migration_versions().len(),
+            MIGRATIONS.len(),
+            "版本清单与迁移表同长"
+        );
+        assert!(migration_versions().contains(&"012"));
+    }
+
+    /// 老库升级：round98 的 settings token 被搬进表（用户不用重新配 agent）。
+    #[test]
+    fn test_migration_012_moves_legacy_settings_token() {
+        let conn = conn_until("011");
+        let legacy = "0123456789abcdef0123456789abcdef";
+        set_setting(&conn, "external_api_token", legacy).expect("写老 token");
+        set_setting(&conn, "external_api_enabled", "1").expect("写开关");
+
+        migrate(&conn).expect("升级到 012");
+
+        let rows = list_api_tokens(&conn).expect("读 token 表");
+        assert_eq!(rows.len(), 1, "老 token 应该正好搬出一条");
+        assert_eq!(rows[0].token, legacy);
+        assert_eq!(rows[0].label, "v1 token");
+        assert!(rows[0].revoked_at.is_none(), "搬过来的 token 必须可用");
+        // settings 那一行不动（老版本回退时还能读到）
+        assert_eq!(
+            get_setting(&conn, "external_api_token").unwrap().as_deref(),
+            Some(legacy)
+        );
+    }
+
+    /// 坏形状的老 token 不搬（读侧本来就回默认，不能把垃圾带成可用 token）。
+    #[test]
+    fn test_migration_012_skips_bad_legacy_token() {
+        let conn = conn_until("011");
+        set_setting(&conn, "external_api_token", "不是十六进制的坏值").expect("写坏 token");
+        migrate(&conn).expect("升级到 012");
+        assert!(list_api_tokens(&conn).unwrap().is_empty(), "坏值不该进表");
+    }
+
+    /// 重复 migrate 不会重复搬（幂等）。
+    #[test]
+    fn test_migration_012_is_idempotent() {
+        let conn = conn_until("011");
+        set_setting(&conn, "external_api_token", &"a".repeat(32)).unwrap();
+        migrate(&conn).expect("第一次");
+        migrate(&conn).expect("第二次");
+        assert_eq!(list_api_tokens(&conn).unwrap().len(), 1);
+    }
+
+    /// round100（先证红）：013 把全局写范围抄进每条 token、删历史吊销行、删全局 3 键。
+    #[test]
+    fn test_migration_013_moves_scope_and_purges_revoked() {
+        let conn = conn_until("012");
+        // 012 形状：没有范围列，只能按老列插入。
+        conn.execute(
+            "INSERT INTO api_tokens (id, label, token, created_at) VALUES ('t1', 'agent', ?1, 1)",
+            [&"a".repeat(32)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO api_tokens (id, label, token, created_at, revoked_at)
+             VALUES ('t2', 'old', ?1, 2, 900)",
+            [&"b".repeat(32)],
+        )
+        .unwrap();
+        set_setting(&conn, "external_api_write_categories", "[\"学业 OS\"]").unwrap();
+        set_setting(&conn, "external_api_allow_new_category", "1").unwrap();
+        set_setting(&conn, "external_api_allow_uncategorized", "0").unwrap();
+
+        migrate(&conn).expect("升级到 013");
+
+        let applied: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM schema_migrations WHERE version = '013'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(applied, 1, "013 只记一次");
+        let cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(api_tokens)")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        for c in ["write_categories", "allow_new_category", "allow_uncategorized"] {
+            assert!(cols.iter().any(|x| x == c), "缺列 {c}：{cols:?}");
+        }
+
+        let t1 = load_api_token(&conn, "t1").unwrap().expect("有效 token 还在");
+        assert_eq!(t1.scope.write_categories, vec!["学业 OS"], "全局范围要抄进现存 token");
+        assert!(t1.scope.allow_new_category, "允许新建分类要跟着搬");
+        assert!(!t1.scope.allow_uncategorized, "未分类开关要跟着搬");
+        assert!(load_api_token(&conn, "t2").unwrap().is_none(), "历史吊销行必须删掉");
+        assert_eq!(list_api_tokens(&conn).unwrap().len(), 1);
+
+        for key in [
+            "external_api_write_categories",
+            "external_api_allow_new_category",
+            "external_api_allow_uncategorized",
+        ] {
+            assert!(get_setting(&conn, key).unwrap().is_none(), "全局键要删掉：{key}");
+        }
+    }
+
+    /// token 表：范围读写 / 删除即消失 / 已吊销行不列 / 启动清理 / `last_used` 节流。
+    #[test]
+    fn test_api_token_store_and_scope() {
+        let conn = test_conn();
+        let a = insert_api_token(
+            &conn,
+            "ta",
+            "学业OS",
+            &"a".repeat(32),
+            &ApiTokenScope {
+                write_categories: vec!["学业 OS".into()],
+                allow_new_category: true,
+                allow_uncategorized: false,
+            },
+            100,
+        )
+        .unwrap();
+        let b = insert_api_token(
+            &conn,
+            "tb",
+            "cursor",
+            &"b".repeat(32),
+            &ApiTokenScope { write_categories: vec![], allow_new_category: false, allow_uncategorized: true },
+            200,
+        )
+        .unwrap();
+        assert_eq!(a.scope.write_categories, vec!["学业 OS"]);
+        assert!(a.scope.allow_new_category);
+        assert!(!a.scope.allow_uncategorized);
+        assert!(b.scope.write_categories.is_empty());
+        assert!(b.scope.allow_uncategorized);
+        assert!(a.last_used_at.is_none());
+
+        // 前端拿到的 JSON 形状（`#[serde(flatten)] scope` 后仍是平铺的 camelCase 三字段）
+        let json = serde_json::to_value(&a).unwrap();
+        assert_eq!(json["writeCategories"], serde_json::json!(["学业 OS"]));
+        assert_eq!(json["allowNewCategory"], serde_json::json!(true));
+        assert_eq!(json["allowUncategorized"], serde_json::json!(false));
+
+        assert_eq!(
+            list_api_tokens(&conn)
+                .unwrap()
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ta", "tb"]
+        );
+        assert_eq!(active_api_tokens(&conn).unwrap().len(), 2);
+
+        // 改范围：返回更新后的行；不存在 → None
+        let updated = update_api_token_scope(
+            &conn,
+            "ta",
+            &ApiTokenScope { write_categories: vec!["工作".into()], allow_new_category: false, allow_uncategorized: true },
+        )
+        .unwrap()
+            .expect("改范围");
+        assert_eq!(updated.scope.write_categories, vec!["工作"]);
+        assert!(!updated.scope.allow_new_category);
+        assert!(updated.scope.allow_uncategorized);
+        assert!(update_api_token_scope(&conn, "nope", &ApiTokenScope::default())
+            .unwrap()
+            .is_none());
+
+        // 删除 = 行真的没了；重复删除返回 false
+        assert!(delete_api_token(&conn, "ta").unwrap());
+        assert!(!delete_api_token(&conn, "ta").unwrap());
+        assert!(load_api_token(&conn, "ta").unwrap().is_none());
+        assert_eq!(list_api_tokens(&conn).unwrap().len(), 1);
+
+        // 旧版降级写下的吊销行：列表 / 鉴权都不认，启动清理会删掉
+        conn.execute("UPDATE api_tokens SET revoked_at = 999 WHERE id = 'tb'", [])
+            .unwrap();
+        assert!(list_api_tokens(&conn).unwrap().is_empty(), "已吊销行不列");
+        assert!(active_api_tokens(&conn).unwrap().is_empty());
+        assert_eq!(count_revoked_api_tokens(&conn), 1);
+        assert_eq!(purge_revoked_api_tokens(&conn).unwrap(), 1);
+        assert_eq!(count_revoked_api_tokens(&conn), 0);
+
+        // 删除全部
+        let c = insert_api_token(
+            &conn,
+            "tc",
+            "c",
+            &"c".repeat(32),
+            &ApiTokenScope::default(),
+            300,
+        )
+        .unwrap();
+        assert_eq!(delete_all_api_tokens(&conn).unwrap(), 1);
+        assert!(load_api_token(&conn, "tc").unwrap().is_none());
+        assert_eq!(c.created_at, 300);
+
+        // last_used 节流：60 秒内不重复写；过了窗口才写
+        let d = insert_api_token(
+            &conn,
+            "td",
+            "d",
+            &"d".repeat(32),
+            &ApiTokenScope::default(),
+            400,
+        )
+        .unwrap();
+        assert!(touch_api_token(&conn, "td", 1_000, 60).unwrap(), "第一次一定写");
+        assert!(!touch_api_token(&conn, "td", 1_030, 60).unwrap(), "30 秒内不写");
+        assert!(touch_api_token(&conn, "td", 1_061, 60).unwrap(), "过了 60 秒才写");
+        assert_eq!(
+            load_api_token(&conn, "td").unwrap().unwrap().last_used_at,
+            Some(1_061)
+        );
+        assert_eq!(d.created_at, 400);
+    }
+
+    /// 幂等表：写入 / 读回 / 同 key 覆盖 / 过期清理。
+    #[test]
+    fn test_api_idempotency_store() {
+        let conn = test_conn();
+        assert!(get_api_idempotency(&conn, "k1").unwrap().is_none());
+
+        put_api_idempotency(&conn, "k1", "fp1", 200, "{\"ok\":true}", 1_000).unwrap();
+        put_api_idempotency(&conn, "k2", "fp2", 409, "{\"error\":{}}", 2_000).unwrap();
+        let hit = get_api_idempotency(&conn, "k1").unwrap().unwrap();
+        assert_eq!(hit.fingerprint, "fp1");
+        assert_eq!(hit.status, 200);
+        assert_eq!(hit.response, "{\"ok\":true}");
+
+        // 同 key 覆盖（调用方只在首次写；这里验证 SQL 语义）
+        put_api_idempotency(&conn, "k1", "fp1", 200, "{\"ok\":false}", 3_000).unwrap();
+        assert_eq!(get_api_idempotency(&conn, "k1").unwrap().unwrap().response, "{\"ok\":false}");
+
+        // 24h 保留：只清更早的（k2 建在 2000，窗 1500 = 保留 2000 之后的 → k1@3000 留下、k2 被清）
+        assert_eq!(prune_api_idempotency(&conn, 2_500).unwrap(), 1, "k2 被清");
+        assert!(get_api_idempotency(&conn, "k2").unwrap().is_none());
+        assert!(get_api_idempotency(&conn, "k1").unwrap().is_some(), "k1 的 created_at 已刷新到 3000");
     }
 }

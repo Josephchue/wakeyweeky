@@ -279,7 +279,7 @@ pub(crate) fn set_blocks_layer_impl(
 
 /// round69（B3）：**复制手势**落地用的输入 —— 前端只给这几个字段；
 /// 状态 / 历史 / 序列 / 行为事实一律不复制（新块从 `planned` 开始）。
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct CopySpec {
     pub task_id: String,
     pub start_at: i64,

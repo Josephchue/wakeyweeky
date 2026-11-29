@@ -390,5 +390,21 @@
   "现在不计入精力（点一下恢复）": "Currently excluded from energy (click to restore)",
   "点一下：这块不计入精力": "Click: exclude this block from energy",
   "块开始时提醒我": "Remind me when the block starts",
-  "块结束时提醒我": "Remind me when the block ends"
+  "块结束时提醒我": "Remind me when the block ends",
+  "外部协同": "External API",
+  "启用本机外部访问": "Enable local external access",
+  "关闭时不监听任何端口；打开后会自动生成 token。": "When off, no port is listened on; turning it on generates a token.",
+  "已关闭": "Off",
+  "监听中 · 127.0.0.1:{port}": "Listening on 127.0.0.1:{port}",
+  "启动失败：{e}": "Failed to start: {e}",
+  "token": "Token",
+  "显示": "Show",
+  "隐藏": "Hide",
+  "复制": "Copy",
+  "已复制 token": "Token copied",
+  "复制失败，请手动选中复制": "Couldn't copy — select and copy it manually",
+  "轮换 token": "Rotate token",
+  "轮换后旧 token 立即失效；正在跑的脚本要换成新的。": "The old token stops working immediately; running scripts need the new one.",
+  "已轮换，旧 token 已失效": "Token rotated — the old one is now invalid",
+  "外部 agent 用 Authorization: Bearer <token> 读 /v1/query/*；SKILL 与只读 MCP 都在 docs/外部协同/。": "External agents read /v1/query/* with Authorization: Bearer <token>; the SKILL and read-only MCP live in the repo's external-collaboration docs folder."
 }
